@@ -639,7 +639,12 @@ class BaseKVPoolScheduler(ABC):
             request_tracker,
             self.cache_transfer_granularity,
             load_spec=load_spec,
-            skip_save=None,
+            # This path only dispatches an in-flight async load: the request is
+            # not in this step's scheduled requests, so Core exposes no current
+            # block table for it. Synthesizing a save job here makes
+            # _apply_current_save_block_ids() assert on "Missing Core save block
+            # table" for kv_consumer roles (load_async + enable_lookup).
+            skip_save=True,
             block_hashes=request.block_hashes,
             discard_partial_chunks=self._discard_partial_chunks,
             original_block_size=self.original_block_size,
