@@ -50,6 +50,7 @@ from vllm_ascend.attention.utils import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.utils import all_gather_async
+from vllm_ascend.models.qwen4_exp.capabilities import use_qsa_hotpath
 from vllm_ascend.ops.triton.linearnorm import qsa_rmsnorm_mrope as _qsa_rmsnorm_mrope  # noqa: F401
 from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     can_fuse_qsa_compress_norm_store,
@@ -1062,7 +1063,12 @@ class AscendQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         block_size = self.cache_config.block_size
-        if block_size and block_size % QSA_INDEXER_KERNEL_BLOCK_SIZE == 0 and self.large_indexer_pages:
+        if (
+            use_qsa_hotpath()
+            and block_size
+            and block_size % QSA_INDEXER_KERNEL_BLOCK_SIZE == 0
+            and self.large_indexer_pages
+        ):
             return AscendQSACompressedKeyBackend
         return super().get_attn_backend()
 
@@ -1155,7 +1161,12 @@ class AscendPCPQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
 
     def get_attn_backend(self) -> type[AscendPCPQSAIndexerBackend]:
         block_size = self.cache_config.block_size
-        if block_size and block_size % QSA_INDEXER_KERNEL_BLOCK_SIZE == 0 and self.large_indexer_pages:
+        if (
+            use_qsa_hotpath()
+            and block_size
+            and block_size % QSA_INDEXER_KERNEL_BLOCK_SIZE == 0
+            and self.large_indexer_pages
+        ):
             return AscendPCPQSACompressedKeyBackend
         return AscendPCPQSAIndexerBackend
 

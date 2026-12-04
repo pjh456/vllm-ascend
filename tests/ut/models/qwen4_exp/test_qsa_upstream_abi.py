@@ -350,6 +350,32 @@ def test_pcp_indexer_compresses_complete_groups_across_ranks(monkeypatch) -> Non
     torch.testing.assert_close(store.call_args_list[1].args[1], raw_write.slot_mapping)
 
 
+@pytest.mark.parametrize(
+    ("cache_type", "default_backend", "large_block_backend"),
+    [
+        (qsa.AscendQSACompressedKeyCache, qsa.QSAIndexerBackend, qsa.AscendQSACompressedKeyBackend),
+        (qsa.AscendPCPQSACompressedKeyCache, qsa.AscendPCPQSAIndexerBackend, qsa.AscendPCPQSACompressedKeyBackend),
+    ],
+)
+@pytest.mark.parametrize(
+    ("hotpath", "block_size", "expect_large_block"),
+    [(False, 2048, False), (True, 2048, True), (True, 512, True), (True, 128, False)],
+)
+def test_compressed_key_backend_selection(
+    monkeypatch, cache_type, default_backend, large_block_backend, hotpath, block_size, expect_large_block
+) -> None:
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: hotpath)
+    cache = cache_type(
+        vllm_config=SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={})),
+        cache_config=SimpleNamespace(block_size=block_size),
+        dtype=torch.bfloat16,
+        head_size=128,
+        compress_ratio=4,
+        prefix="compressed",
+    )
+    assert cache.get_attn_backend() is (large_block_backend if expect_large_block else default_backend)
+
+
 def test_pcp_indexer_replaces_registered_cache_owners() -> None:
     static_context: dict[str, object] = {}
     config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=static_context))

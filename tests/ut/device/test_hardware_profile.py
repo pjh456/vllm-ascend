@@ -87,6 +87,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.GLM_DSA_PACKED_INT8_QSFA,
         HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
         HardwareCapability.NPU_TOP_K_TOP_P,
+        HardwareCapability.QWEN4EXP_QSA_HOTPATH,
         HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
     },
     AscendDeviceType._310P: frozenset(
@@ -146,6 +147,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.MOE_GATING_TOP_K_HASH_VISION,
             HardwareCapability.NPUGRAPH_EX,
             HardwareCapability.NPU_TOP_K_TOP_P,
+            HardwareCapability.QWEN4EXP_QSA_HOTPATH,
             HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
             HardwareCapability.RUNTIME_CUSTOM_OPS,
             HardwareCapability.STANDARD_MAMBA_PATCH,
@@ -323,6 +325,20 @@ def test_current_hardware_profile_uses_device_config() -> None:
     expected_profile = get_hardware_profile(get_device_config()._device_type)
 
     assert get_current_hardware_profile() is expected_profile
+
+
+@pytest.mark.parametrize(
+    ("device_type", "expected"),
+    [
+        (AscendDeviceType.A2, False),
+        (AscendDeviceType.A3, True),
+        (AscendDeviceType.A5, True),
+        (AscendDeviceType._310P, False),
+    ],
+)
+def test_qwen4_exp_qsa_hotpath_capability(device_type, expected) -> None:
+    profile = get_hardware_profile(device_type)
+    assert profile.supports(HardwareCapability.QWEN4EXP_QSA_HOTPATH) is expected
 
 
 def test_current_hardware_profile_is_dynamo_safe(monkeypatch: pytest.MonkeyPatch) -> None:
