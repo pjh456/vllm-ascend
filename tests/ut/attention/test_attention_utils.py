@@ -137,7 +137,7 @@ def _spec_config(method: str, parallel_drafting: bool) -> MagicMock:
     spec_config.parallel_drafting = parallel_drafting
     spec_config.speculator_config.parallel_drafting = parallel_drafting
     spec_config.use_dspark.return_value = method == "dspark"
-    spec_config.use_dflash.return_value = method == "dflash"
+    spec_config.method = method
     spec_config.draft_model_config = None
     return spec_config
 
@@ -210,7 +210,7 @@ def test_select_seq_lens_qwen4_dflash2_keeps_cpu_bounds(
     spec_config = SimpleNamespace(
         speculator_config=SimpleNamespace(parallel_drafting=True),
         use_dspark=lambda: False,
-        use_dflash=lambda: True,
+        method="dflash",
         draft_model_config=SimpleNamespace(architectures=draft_architectures),
     )
 
@@ -240,7 +240,7 @@ def test_select_seq_lens_reads_the_speculator_capability(
     spec_config = SimpleNamespace(
         speculator_config=SimpleNamespace(parallel_drafting=parallel_drafting),
         use_dspark=lambda: method == "dspark",
-        use_dflash=lambda: method == "dflash",
+        method=method,
         draft_model_config=None,
     )
 

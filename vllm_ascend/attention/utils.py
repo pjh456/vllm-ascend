@@ -843,8 +843,10 @@ def _select_seq_lens(
         parallel_drafting = speculative_config.speculator_config.parallel_drafting
         if parallel_drafting:
             draft_model_config = getattr(speculative_config, "draft_model_config", None)
+            # The image's SpeculativeConfig predates use_dflash(); the method
+            # string is the stable capability signal on this pin.
             is_qwen_dflash2 = (
-                speculative_config.use_dflash()
+                getattr(speculative_config, "method", None) == "dflash"
                 and draft_model_config is not None
                 and "DFlash2DraftModel" in (draft_model_config.architectures or ())
                 and getattr(model_config, "architecture", None)
