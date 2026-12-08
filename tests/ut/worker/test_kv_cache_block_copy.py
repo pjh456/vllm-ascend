@@ -247,3 +247,162 @@ def test_copy_kv_cache_blocks_copies_combined_kv_with_leading_pair_axis(num_bloc
         copy_kv_cache_blocks_inplace([cache], num_blocks, copies)
 
         torch.testing.assert_close(raw_storage, expected, rtol=0, atol=0)
+
+
+def _reference_block_copy(caches, num_blocks, copies):
+    """The pre-batching per-block implementation, used as the oracle."""
+    for tensor in caches:
+        kernel_blocks_per_block = tensor.shape[0] // num_blocks
+        blocks = torch.as_strided(
+            tensor,
+            size=(num_blocks, kernel_blocks_per_block, *tensor.shape[1:]),
+            stride=(
+                tensor.stride(0) * kernel_blocks_per_block,
+                tensor.stride(0),
+                *tensor.stride()[1:],
+            ),
+            storage_offset=tensor.storage_offset(),
+        )
+        source_blocks = torch.stack([blocks[copy.src_block_id] for copy in copies])
+        for index, copy in enumerate(copies):
+            blocks[copy.dst_block_id].copy_(source_blocks[index])
+
+
+def test_copy_kv_cache_blocks_copies_disjoint_pages_without_snapshot(monkeypatch):
+    num_blocks = 6
+    cache = torch.arange(num_blocks * 6, dtype=torch.float32).view(num_blocks, 6)
+    copies = [
+        KVCacheBlockCopy(src_block_id=0, dst_block_id=3),
+        KVCacheBlockCopy(src_block_id=1, dst_block_id=4),
+        KVCacheBlockCopy(src_block_id=2, dst_block_id=5),
+    ]
+    expected = cache.clone()
+    _reference_block_copy([expected], num_blocks, copies)
+
+    calls = []
+    original_foreach_copy = torch._foreach_copy_
+
+    def foreach_copy_spy(destinations, sources, *args, **kwargs):
+        calls.append((len(destinations), len(sources)))
+        return original_foreach_copy(destinations, sources, *args, **kwargs)
+
+    def fail_snapshot_or_index(*args, **kwargs):
+        raise AssertionError("disjoint CoW destinations must copy directly")
+
+    monkeypatch.setattr(torch, "_foreach_copy_", foreach_copy_spy)
+    monkeypatch.setattr(torch, "stack", fail_snapshot_or_index)
+    monkeypatch.setattr(torch, "index_select", fail_snapshot_or_index)
+    monkeypatch.setattr(torch.Tensor, "index_copy_", fail_snapshot_or_index)
+    copy_kv_cache_blocks_inplace([cache], num_blocks, copies)
+
+    assert calls == [(len(copies), len(copies))]
+    torch.testing.assert_close(cache, expected, rtol=0, atol=0)
+
+
+def test_copy_kv_cache_blocks_batches_strided_pages_with_foreach(monkeypatch):
+    num_blocks = 5
+    page_stride = 11
+    storage_offset = 7
+    raw_storage = torch.arange(storage_offset + num_blocks * page_stride + 9, dtype=torch.float32)
+    cache = torch.as_strided(
+        raw_storage,
+        size=(num_blocks, 2, 3),
+        stride=(page_stride, 3, 1),
+        storage_offset=storage_offset,
+    )
+    assert not cache.is_contiguous()
+    copies = [
+        KVCacheBlockCopy(src_block_id=1, dst_block_id=2),
+        KVCacheBlockCopy(src_block_id=2, dst_block_id=1),
+        KVCacheBlockCopy(src_block_id=1, dst_block_id=3),
+    ]
+    expected_storage = raw_storage.clone()
+    expected_cache = torch.as_strided(
+        expected_storage,
+        size=(num_blocks, 2, 3),
+        stride=(page_stride, 3, 1),
+        storage_offset=storage_offset,
+    )
+    _reference_block_copy([expected_cache], num_blocks, copies)
+
+    calls = []
+    original_foreach_copy = torch._foreach_copy_
+
+    def foreach_copy_spy(destinations, sources, *args, **kwargs):
+        calls.append((len(destinations), len(sources)))
+        return original_foreach_copy(destinations, sources, *args, **kwargs)
+
+    def fail_index_path(*args, **kwargs):
+        raise AssertionError("strided pages must not use the in-place index path")
+
+    monkeypatch.setattr(torch, "_foreach_copy_", foreach_copy_spy)
+    monkeypatch.setattr(torch, "index_select", fail_index_path)
+    monkeypatch.setattr(torch.Tensor, "index_copy_", fail_index_path)
+    copy_kv_cache_blocks_inplace([cache], num_blocks, copies)
+
+    assert calls == [(len(copies), len(copies))]
+    torch.testing.assert_close(raw_storage, expected_storage, rtol=0, atol=0)
+
+
+def test_copy_kv_cache_blocks_duplicate_destination_keeps_last_write(monkeypatch):
+    num_blocks = 6
+    cache = torch.arange(num_blocks * 3, dtype=torch.float32).view(num_blocks, 3)
+    copies = [
+        KVCacheBlockCopy(src_block_id=0, dst_block_id=3),
+        KVCacheBlockCopy(src_block_id=1, dst_block_id=3),
+        KVCacheBlockCopy(src_block_id=2, dst_block_id=4),
+    ]
+    expected = cache.clone()
+    _reference_block_copy([expected], num_blocks, copies)
+
+    def fail_batched_path(*args, **kwargs):
+        raise AssertionError("duplicate destinations must use the per-block loop")
+
+    monkeypatch.setattr(torch, "stack", fail_batched_path)
+    monkeypatch.setattr(torch, "index_select", fail_batched_path)
+    monkeypatch.setattr(torch.Tensor, "index_copy_", fail_batched_path)
+    monkeypatch.setattr(torch, "_foreach_copy_", fail_batched_path)
+    copy_kv_cache_blocks_inplace([cache], num_blocks, copies)
+
+    torch.testing.assert_close(cache, expected, rtol=0, atol=0)
+
+
+def test_copy_kv_cache_blocks_batches_multiple_segments():
+    num_blocks = 3
+    conv = torch.arange(num_blocks * 2, dtype=torch.float32).view(num_blocks, 2)
+    ssm = torch.arange(100, 100 + num_blocks * 4, dtype=torch.float32).view(num_blocks, 4)
+    expected_conv, expected_ssm = conv.clone(), ssm.clone()
+    copies = [KVCacheBlockCopy(src_block_id=0, dst_block_id=2)]
+    _reference_block_copy([expected_conv, expected_ssm], num_blocks, copies)
+
+    copy_kv_cache_blocks_inplace([conv, ssm], num_blocks, copies)
+
+    torch.testing.assert_close(conv, expected_conv, rtol=0, atol=0)
+    torch.testing.assert_close(ssm, expected_ssm, rtol=0, atol=0)
+
+
+def test_copy_kv_cache_blocks_batches_pages_with_multiple_kernel_blocks():
+    num_blocks = 4
+    kernel_blocks_per_page = 3
+    cache = torch.arange(num_blocks * kernel_blocks_per_page * 2, dtype=torch.float32).view(
+        num_blocks * kernel_blocks_per_page, 2
+    )
+    copies = [
+        KVCacheBlockCopy(src_block_id=1, dst_block_id=2),
+        KVCacheBlockCopy(src_block_id=3, dst_block_id=0),
+    ]
+    expected = cache.clone()
+    _reference_block_copy([expected], num_blocks, copies)
+
+    copy_kv_cache_blocks_inplace([cache], num_blocks, copies)
+
+    torch.testing.assert_close(cache, expected, rtol=0, atol=0)
+
+
+def test_copy_kv_cache_blocks_empty_copies_is_noop():
+    cache = torch.arange(12, dtype=torch.float32).view(4, 3)
+    before = cache.clone()
+
+    copy_kv_cache_blocks_inplace([cache], 4, [])
+
+    torch.testing.assert_close(cache, before, rtol=0, atol=0)

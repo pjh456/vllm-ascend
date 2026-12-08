@@ -35,6 +35,8 @@ def copy_kv_cache_blocks_inplace(
     that complete storage as ``[num_blocks, page_size]`` therefore copies the
     wrong byte ranges. Copy every tensor segment as ``num_blocks`` complete
     physical pages instead. A page may span multiple kernel-level cache blocks.
+    Snapshot sources only when a destination is also a source; disjoint CoW
+    copies write directly.
     """
     if not kv_cache_block_copies:
         return
@@ -97,6 +99,19 @@ def copy_kv_cache_blocks_inplace(
             selected.append(tensor)
     cache_tensors = selected
 
+    src_ids = [copy.src_block_id for copy in kv_cache_block_copies]
+    dst_ids = [copy.dst_block_id for copy in kv_cache_block_copies]
+    # A source page is only clobbered by another copy when the same physical
+    # block appears on both sides (swap/cycle). CoW destinations come from the
+    # free pool and are disjoint from every retained source, so the common case
+    # can copy directly and skip the full source snapshot.
+    sources_survive = set(src_ids).isdisjoint(dst_ids)
+    # A batched writer needs each destination written once. A repeated
+    # destination requires the historical in-order "last write wins" result.
+    # A single copy does not need a batch.
+    batch_destinations = len(dst_ids) > 1 and len(set(dst_ids)) == len(dst_ids)
+    foreach_copy = getattr(torch, "_foreach_copy_", None) if batch_destinations else None
+
     device = cache_tensors[0].device
     for tensor in cache_tensors:
         assert tensor.device == device
@@ -115,9 +130,24 @@ def copy_kv_cache_blocks_inplace(
             stride=(tensor.stride(0) * kernel_blocks_per_block, tensor.stride(0), *tensor.stride()[1:]),
             storage_offset=tensor.storage_offset(),
         )
-        source_blocks = torch.stack([blocks[copy.src_block_id] for copy in kv_cache_block_copies])
-        for index, copy in enumerate(kv_cache_block_copies):
-            blocks[copy.dst_block_id].copy_(source_blocks[index])
+        if sources_survive:
+            if foreach_copy is not None:
+                foreach_copy(
+                    [blocks[dst_id] for dst_id in dst_ids],
+                    [blocks[src_id] for src_id in src_ids],
+                )
+            else:
+                for copy in kv_cache_block_copies:
+                    blocks[copy.dst_block_id].copy_(blocks[copy.src_block_id])
+            continue
+        source_blocks = torch.stack([blocks[src_id] for src_id in src_ids])
+        if foreach_copy is not None:
+            # The snapshot preserves cyclic sources. Destinations are unique,
+            # so their write order does not matter.
+            foreach_copy([blocks[dst_id] for dst_id in dst_ids], list(source_blocks.unbind(0)))
+        else:
+            for index, copy in enumerate(kv_cache_block_copies):
+                blocks[copy.dst_block_id].copy_(source_blocks[index])
 
 
 def _group_tensor_strides(
