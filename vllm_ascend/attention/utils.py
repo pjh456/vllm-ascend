@@ -821,9 +821,8 @@ def _select_seq_lens(
     Defaults to the CPU mirror: ``_seq_lens_cpu`` is always available and
     updated during draft iterations, while ``seq_lens_cpu`` is None in async
     spec decode mode. Cross-attention and generic parallel drafting override
-    this with the NPU ``seq_lens``; the one exception is DSpark on the GLM5.2
-    family, whose CPU mirror carries the same post-rejection-sampling lengths
-    across draft iterations, so building from it skips the NPU->CPU sync at
+    this with the NPU ``seq_lens``. GLM DSpark and Qwen4 DFlash2 keep the
+    per-request CPU bounds instead, skipping the NPU->CPU sync at
     ``seq_lens.tolist()`` in the metadata build.
     """
     # Prefer _seq_lens_cpu (always available, updated during draft
@@ -842,10 +841,32 @@ def _select_seq_lens(
     if speculative_config is not None:
         # vLLM #63373 moved this capability off the deprecated legacy field.
         parallel_drafting = speculative_config.speculator_config.parallel_drafting
-        # PARD / DFlash (and DSpark on other models) keep the NPU seq_lens;
-        # only DSpark on the GLM5.2 family keeps the CPU mirror above.
-        if parallel_drafting and not (speculative_config.use_dspark() and _is_glm_model(model_config)):
-            seq_lens = common_attn_metadata.seq_lens
+        if parallel_drafting:
+            draft_model_config = getattr(speculative_config, "draft_model_config", None)
+            is_qwen_dflash2 = (
+                speculative_config.use_dflash()
+                and draft_model_config is not None
+                and "DFlash2DraftModel" in (draft_model_config.architectures or ())
+                and getattr(model_config, "architecture", None)
+                in (
+                    "Qwen4ExpForCausalLM",
+                    "Qwen4ExpForConditionalGeneration",
+                    "Qwen4MoeForConditionalGeneration",
+                )
+            )
+            # PARD and other parallel drafters need the exact device lengths.
+            # The whitelisted paths keep the CPU per-request bound above and
+            # skip the NPU->CPU sync at ``seq_lens.tolist()``.
+            #
+            # The Qwen4 DFlash2 mirror is optimistic: it counts the scheduled
+            # draft tokens before rejection sampling. FIA may therefore read a
+            # KV slot for a token the target later rejects and never writes.
+            # This is safe because the existing non-causal padding fix masks
+            # the padded query tail and never-written slots stay harmless; the
+            # bound also never understates the real length.
+            use_cpu_bounds = is_qwen_dflash2 or (speculative_config.use_dspark() and _is_glm_model(model_config))
+            if not use_cpu_bounds:
+                seq_lens = common_attn_metadata.seq_lens
     return seq_lens
 
 

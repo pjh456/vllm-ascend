@@ -137,12 +137,17 @@ def _spec_config(method: str, parallel_drafting: bool) -> MagicMock:
     spec_config.parallel_drafting = parallel_drafting
     spec_config.speculator_config.parallel_drafting = parallel_drafting
     spec_config.use_dspark.return_value = method == "dspark"
+    spec_config.use_dflash.return_value = method == "dflash"
+    spec_config.draft_model_config = None
     return spec_config
 
 
-def _vllm_config(model_type: str) -> SimpleNamespace:
+def _vllm_config(model_type: str, architecture: str | None = None) -> SimpleNamespace:
     return SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type)),
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(model_type=model_type),
+            architecture=architecture,
+        ),
     )
 
 
@@ -184,6 +189,39 @@ def test_select_seq_lens_spec_decode(
 
 
 @pytest.mark.parametrize(
+    ("architecture", "draft_architectures", "expected"),
+    [
+        # Qwen4 DFlash2 keeps the optimistic CPU bounds (including the MoE
+        # target that the deploy config registers).
+        ("Qwen4ExpForCausalLM", ["DFlash2DraftModel"], CPU_SEQ_LENS[:NUM_REQS]),
+        ("Qwen4ExpForConditionalGeneration", ["DFlash2DraftModel"], CPU_SEQ_LENS[:NUM_REQS]),
+        ("Qwen4MoeForConditionalGeneration", ["DFlash2DraftModel"], CPU_SEQ_LENS[:NUM_REQS]),
+        # Other targets or drafters keep the exact NPU seq_lens.
+        ("Qwen3ForCausalLM", ["DFlash2DraftModel"], NPU_SEQ_LENS),
+        ("Qwen4MoeForConditionalGeneration", ["SomeOtherDraftModel"], NPU_SEQ_LENS),
+        ("Qwen4MoeForConditionalGeneration", [], NPU_SEQ_LENS),
+    ],
+)
+def test_select_seq_lens_qwen4_dflash2_keeps_cpu_bounds(
+    architecture: str,
+    draft_architectures: list[str],
+    expected: torch.Tensor,
+) -> None:
+    spec_config = SimpleNamespace(
+        speculator_config=SimpleNamespace(parallel_drafting=True),
+        use_dspark=lambda: False,
+        use_dflash=lambda: True,
+        draft_model_config=SimpleNamespace(architectures=draft_architectures),
+    )
+
+    seq_lens = _select_seq_lens(
+        _common_attn_metadata(), None, spec_config, _vllm_config("qwen4_moe", architecture)
+    )
+
+    torch.testing.assert_close(seq_lens, expected)
+
+
+@pytest.mark.parametrize(
     ("method", "model_type", "parallel_drafting", "expected"),
     [
         ("dspark", "qwen3", True, NPU_SEQ_LENS),
@@ -202,6 +240,8 @@ def test_select_seq_lens_reads_the_speculator_capability(
     spec_config = SimpleNamespace(
         speculator_config=SimpleNamespace(parallel_drafting=parallel_drafting),
         use_dspark=lambda: method == "dspark",
+        use_dflash=lambda: method == "dflash",
+        draft_model_config=None,
     )
 
     seq_lens = _select_seq_lens(_common_attn_metadata(), None, spec_config, _vllm_config(model_type))
