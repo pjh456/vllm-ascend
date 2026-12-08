@@ -36,6 +36,7 @@ from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import RoutedMoEMilestones
 from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
+from vllm_ascend.ops.fused_moe.expert_map_utils import has_expert_map_layout, mark_expert_map_layout
 from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
 from vllm_ascend.ops.fused_moe.moe_comm_method import (
     AllGatherCommImpl,
@@ -476,6 +477,36 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                 raise ValueError("Every Ascend EPLB expert row must be flattenable without a copy.") from exc
         return flattened_weights
 
+    def _mark_ascend_expert_map_layout(self) -> None:
+        """Record whether the expert map is one contiguous local block.
+
+        The decision is cached on the map tensor so dispatch can replace the
+        ``expert_map[topk_ids]`` gather with two range compares. Linear
+        placement without redundant experts and with an even split is the only
+        layout where the local block matches the active expert range.
+        """
+        expert_map = getattr(self, "_expert_map", None)
+        moe_config = getattr(self, "moe_config", None)
+        local_num_experts = getattr(self, "local_num_experts", None)
+        expert_map_manager = getattr(self, "expert_map_manager", None)
+        if expert_map is None or moe_config is None or local_num_experts is None:
+            return
+        local_num_experts = int(local_num_experts)
+        parallel_config = moe_config.moe_parallel_config
+        first_expert_idx = int(parallel_config.ep_rank) * local_num_experts
+        last_expert_idx = first_expert_idx + local_num_experts
+        trusted_linear = (
+            getattr(expert_map_manager, "placement_strategy", None) == "linear"
+            and moe_config.num_experts == moe_config.num_logical_experts
+            and parallel_config.ep_size > 0
+            and local_num_experts * parallel_config.ep_size == moe_config.num_experts
+        )
+        mark_expert_map_layout(expert_map, first_expert_idx, last_expert_idx, trusted_linear)
+
+    def update_expert_map_info(self):
+        super().update_expert_map_info()
+        self._mark_ascend_expert_map_layout()
+
     @property
     def ascend_expert_map(self) -> torch.Tensor | None:
         """Return the global-to-local map used by Ascend MoE execution.
@@ -485,7 +516,13 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         buffer. Read the buffer directly so partial instances used by tests do
         not need the full ``quant_method`` graph.
         """
-        return getattr(self, "_expert_map", None)
+        expert_map = getattr(self, "_expert_map", None)
+        if expert_map is not None and not has_expert_map_layout(expert_map):
+            # ``module.to(device)`` can replace the registered buffer, dropping
+            # the cached layout. Recompute it from configuration metadata; the
+            # decision is not read from the device here.
+            self._mark_ascend_expert_map_layout()
+        return expert_map
 
     @property
     def ep_rank(self) -> int:
