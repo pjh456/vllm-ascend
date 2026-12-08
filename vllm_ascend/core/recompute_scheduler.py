@@ -725,7 +725,18 @@ class RecomputeScheduler(Scheduler):
                     assert num_new_tokens > 0
 
                     # Apply Mamba alignment before encoder caps.
-                    if self.need_mamba_block_aligned_split:
+                    # A padded pure-decode step is not a prefill chunk: its tail
+                    # rows are speculative placeholder positions (drafts), not
+                    # prompt tokens, so there is no Mamba prefill checkpoint to
+                    # align. Running the split here would clip the window at the
+                    # next block boundary (start is mid-block whenever
+                    # (n-1) % block_size >= block_size - num_spec) and collapse
+                    # the step back to a single eager row. Skip it and keep the
+                    # full 1 + num_spec window. Decode state checkpoints are
+                    # still materialized per accepted token by the worker's
+                    # postprocess, exactly like any other decode step that
+                    # crosses a block boundary.
+                    if self.need_mamba_block_aligned_split and not pad_spec_decode:
                         num_new_tokens = self._mamba_block_aligned_split(
                             request,
                             num_new_tokens,
@@ -734,15 +745,6 @@ class RecomputeScheduler(Scheduler):
                         )
                         if num_new_tokens == 0:
                             break
-                        if pad_spec_decode and num_new_tokens != 1 + self.num_spec_tokens:
-                            # Alignment clipped the placeholder rows. The split
-                            # aligns prefill chunks, but the padded tail rows are
-                            # speculative positions, not prefill tokens. A padded
-                            # request must keep all 1 + num_spec rows or the
-                            # sampler's row count stops matching its query rows,
-                            # so drop the padding instead of shortening it.
-                            num_new_tokens = 1
-                            pad_spec_decode = False
 
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
