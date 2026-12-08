@@ -1711,6 +1711,7 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
         cls = self._make_worker_class()
         worker = self._make_lookup_worker(cls, self._make_sparse_swa_coordinator())
         worker.m_store.exists.return_value = [1]
+        worker.m_store.batch_is_readable.return_value = [True]
 
         with (
             patch(
@@ -1730,6 +1731,7 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
         # whole segment, so the hit still spans the full token length.
         self.assertEqual(hit, StoreLookupResult(256))
         worker.m_store.exists.assert_called_once_with(["key1"])
+        worker.m_store.batch_is_readable.assert_called_once_with(["key1"])
         store_mask.assert_not_called()
         worker.token_database.process_tokens.assert_not_called()
 
@@ -1737,6 +1739,7 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
         cls = self._make_worker_class()
         worker = self._make_lookup_worker(cls, self._make_sparse_swa_coordinator())
         worker.m_store.exists.return_value = [1]
+        worker.m_store.batch_is_readable.return_value = [True]
 
         with patch(
             "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator._reachable_block_mask",
@@ -1754,6 +1757,200 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
         # tail block beyond the HBM hit goes to the pool.
         self.assertEqual(hit, StoreLookupResult(256))
         worker.m_store.exists.assert_called_once_with(["key1"])
+
+    def test_external_coordinator_lookup_rejects_unreadable_tail(self):
+        """A key allocated by an in-flight/failed PUT is metadata-only."""
+        cls = self._make_worker_class()
+        worker = self._make_lookup_worker(cls, self._make_sparse_swa_coordinator())
+        worker.m_store.exists.return_value = [1]
+        worker.m_store.batch_is_readable.return_value = [False]
+
+        with patch(
+            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator._reachable_block_mask",
+            return_value=[False, True],
+        ):
+            hit = worker._lookup_with_coordinator(
+                256,
+                [b"h0", b"h1"],
+                [0],
+                include_all_ranks=False,
+            )
+
+        # The key exists (batch_is_exist=1) but its blob is not readable, so
+        # lookup must not promise the boundary and must not trigger a load.
+        self.assertEqual(hit, StoreLookupResult(0))
+        worker.m_store.batch_is_readable.assert_called_once_with(["key1"])
+
+    def test_readable_check_is_scoped_to_reachable_groups(self):
+        """Full-attention candidates keep the cheap existence-only path."""
+        cls = self._make_worker_class()
+        worker = object.__new__(cls)
+        worker.m_store = MagicMock()
+        worker.m_store.exists.return_value = [1, 1, 1, 1]
+        worker.m_store.batch_is_readable.return_value = [False, True]
+        worker.cache_coordinator = SimpleNamespace(reachable_group_ids={2})
+
+        present = list(
+            worker._iter_present_lookup_candidates(
+                ["g0a", "g0b", "g2a", "g2b"],
+                [1, 1, 2],
+                candidate_groups=[0, 0, 2],
+            )
+        )
+
+        self.assertEqual(present, [0, 1])
+        worker.m_store.batch_is_readable.assert_called_once_with(["g2a", "g2b"])
+
+    def _make_dflash_coordinator(self):
+        import torch
+        from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
+        from vllm.v1.kv_cache_interface import KVCacheGroup
+
+        from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
+
+        spec = SlidingWindowSpec(block_size=128, num_kv_heads=1, head_size=1, dtype=torch.float32, sliding_window=2048)
+        layer = DFlashSlidingWindowManager.layer_config(
+            spec,
+            sliding_window=2048,
+            num_speculative_tokens=7,
+            max_in_flight_steps=1,
+            num_lookahead_tokens=0,
+        )
+        group = KVCacheGroup.from_layers({"draft.0": layer})
+        return AscendStoreCoordinator(
+            [group],
+            scheduler_block_size=1024,
+            hash_block_size=128,
+            group_block_sizes=[128],
+            group_cache_families=["default"],
+            enable_partial_hash_hits=True,
+        )
+
+    def _verified_dflash_hashes(self, missing: set[int], num_blocks: int = 48):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import ExternalCachedBlockPool
+
+        blocks = [bytes([idx % 251]) * 32 for idx in range(num_blocks)]
+        present = {(0, block) for idx, block in enumerate(blocks) if idx not in missing}
+        pool = ExternalCachedBlockPool(128, present)
+        return blocks, pool, present
+
+    def test_dflash_lookup_shortens_to_verified_window(self):
+        """The DFlash first-block shortcut must not promise an unloaded window."""
+        coord = self._make_dflash_coordinator()
+        # 6144 tokens = 48 blocks; DFlash2 window is 2048 tokens = 16 blocks.
+        # Drop five blocks inside [4096, 6144); the previous window is present.
+        hashes, pool, present = self._verified_dflash_hashes(missing={32, 33, 34, 35, 36})
+        hit = coord.find_partial_hit_tokens(hashes, 6144, pool, hbm_hit_tokens=0)
+
+        self.assertEqual(hit, 4096)
+        masks = coord.load_mask(hashes, hit)
+        for group_id, mask in enumerate(masks):
+            for index, reachable in enumerate(mask):
+                if reachable:
+                    self.assertIn((group_id, bytes(hashes[index])), present)
+
+    def _make_hybrid_dflash_coordinator(self):
+        import torch
+        from vllm.v1.core.single_type_kv_cache_manager import (
+            DFlashSlidingWindowManager,
+            FullAttentionManager,
+        )
+        from vllm.v1.kv_cache_interface import KVCacheGroup
+
+        from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, SlidingWindowSpec
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
+
+        full_spec = FullAttentionSpec(block_size=1024, num_kv_heads=1, head_size=1, dtype=torch.float32)
+        draft_spec = SlidingWindowSpec(
+            block_size=128, num_kv_heads=1, head_size=1, dtype=torch.float32, sliding_window=2048
+        )
+        full_group = KVCacheGroup.from_layers({"full.0": FullAttentionManager.layer_config(full_spec)})
+        draft_group = KVCacheGroup.from_layers(
+            {
+                "draft.0": DFlashSlidingWindowManager.layer_config(
+                    draft_spec,
+                    sliding_window=2048,
+                    num_speculative_tokens=7,
+                    max_in_flight_steps=1,
+                    num_lookahead_tokens=0,
+                )
+            }
+        )
+        return AscendStoreCoordinator(
+            [full_group, draft_group],
+            scheduler_block_size=1024,
+            hash_block_size=128,
+            group_block_sizes=[1024, 128],
+            group_cache_families=["default", "default"],
+            enable_partial_hash_hits=True,
+        )
+
+    def test_partial_window_readable_check_only_touches_draft_window(self):
+        coordinator = self._make_dflash_coordinator()
+        blocks = [bytes([idx % 251]) * 32 for idx in range(48)]
+        candidates = [(0, block) for block in blocks]
+        keys = [f"k{index}" for index in range(len(blocks))]
+        cls = self._make_worker_class()
+        worker = object.__new__(cls)
+        worker.cache_coordinator = coordinator
+        worker.m_store = MagicMock()
+
+        def readable(batch):
+            return [key != "k32" for key in batch]
+
+        worker.m_store.batch_is_readable.side_effect = readable
+        present = set(candidates)
+        verified = worker._verify_partial_reachable_windows(
+            present,
+            candidates,
+            [1] * len(candidates),
+            keys,
+            blocks,
+            6144,
+            hbm_hit_tokens=0,
+        )
+
+        self.assertNotIn((0, blocks[32]), verified)
+        self.assertIn((0, blocks[31]), verified)
+        # Only the 16-block window ending at 6144 is probed.
+        checked = worker.m_store.batch_is_readable.call_args.args[0]
+        self.assertEqual(len(checked), 16)
+        self.assertEqual(checked[0], "k32")
+        self.assertEqual(checked[-1], "k47")
+
+    def test_hybrid_lookup_shortens_instead_of_failing_on_unreadable_draft(self):
+        """One unreadable draft window must not turn into a whole-request 500."""
+        coord = self._make_hybrid_dflash_coordinator()
+        blocks = [bytes([idx % 251]) * 32 for idx in range(48)]
+        # Full attention is complete; the draft window [4096, 6144) is missing
+        # five blocks. The previous draft window is fully readable.
+        present = {(0, block) for block in blocks}
+        present.update({(1, block) for idx, block in enumerate(blocks) if idx < 32 or idx > 36})
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import ExternalCachedBlockPool
+
+        pool = ExternalCachedBlockPool(128, present)
+        hit = coord.find_partial_hit_tokens(blocks, 6144, pool, hbm_hit_tokens=0)
+
+        self.assertEqual(hit, 4096)
+        masks = coord.load_mask(blocks, hit)
+        for group_id, mask in enumerate(masks):
+            for index, reachable in enumerate(mask):
+                if reachable:
+                    self.assertIn((group_id, bytes(blocks[index])), present)
+
+    def test_dflash_lookup_falls_back_when_previous_window_is_missing(self):
+        coord = self._make_dflash_coordinator()
+        # Only the first 2048 tokens are fully readable.
+        hashes, pool, present = self._verified_dflash_hashes(missing=set(range(16, 40)))
+        hit = coord.find_partial_hit_tokens(hashes, 6144, pool, hbm_hit_tokens=0)
+
+        self.assertEqual(hit, 2048)
+        masks = coord.load_mask(hashes, hit)
+        for group_id, mask in enumerate(masks):
+            for index, reachable in enumerate(mask):
+                if reachable:
+                    self.assertIn((group_id, bytes(hashes[index])), present)
 
     def test_layerwise_multi_group_layout_includes_mtp(self):
         import torch

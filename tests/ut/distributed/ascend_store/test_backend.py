@@ -1850,6 +1850,15 @@ class TestMemcacheBackendMethods(unittest.TestCase):
 
         self.assertEqual(b.batch_is_readable(["k1", "k2", "k3"]), [True, False, False])
 
+    def test_batch_is_readable_accepts_non_first_valid_gva(self):
+        b = self._make_backend()
+        multi_replica = MagicMock()
+        multi_replica.size.return_value = 64
+        multi_replica.gva_list.return_value = [0, 0x2000]
+        b.store.batch_get_key_info.return_value = [multi_replica]
+
+        self.assertEqual(b.batch_is_readable(["k1"]), [True])
+
     def test_batch_is_readable_treats_absent_key_as_miss(self):
         b = self._make_backend()
         readable = SimpleNamespace(size=lambda: 64, gva_list=lambda: [0x1000])
