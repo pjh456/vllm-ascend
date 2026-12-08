@@ -1798,6 +1798,11 @@ def _setup_compile_backend(
         )
         # NOTE: Theoretically, we should also add this in the attention ops; the
         # class attribute may still hold the pre-modification value after spawn.
+        # The Qwen4 GDN/QSA entries are Python-only custom ops whose bodies read
+        # host-side metadata (prefill/decode split, checkpoint flags, request
+        # plans). vLLM only auto-splits the legacy qwen_gdn_attention_core name;
+        # the renamed ops must be listed here or PIECEWISE freezes the branches
+        # taken at capture time and replays stale metadata.
         compilation_config.splitting_ops.extend(
             [
                 "vllm::mla_forward",
@@ -1806,6 +1811,10 @@ def _setup_compile_backend(
                 "vllm::minimax_m3_fused_sparse_forward",
                 "vllm::glm5next_kda_forward_with_output",
                 "vllm::step5_sparse_attention_forward",
+                "vllm::qwen_gdn_attention_core_norm_with_output",
+                "vllm::qwen_gdn_packed_attention_core_norm_with_output",
+                "vllm::qwen_gdn_packed_attention_core_norm_scatter_with_output",
+                "vllm::ascend_qsa_shared_dynamic_quant",
             ]
         )
         # npugraph_ex compiles each piece (force_eager) and runs the static/
