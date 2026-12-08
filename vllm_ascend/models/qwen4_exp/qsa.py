@@ -1412,9 +1412,13 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         positions: torch.Tensor,
     ) -> bool:
         section = getattr(self.rotary_emb, "mrope_section", None)
+        # A2 does not expose the QWEN4EXP_QSA_HOTPATH bundle, but this fused
+        # op is a device-side Triton JIT kernel that also runs on A2. The
+        # shape checks below pin every remaining kernel-contract detail
+        # (head_dim, rotary layout, MRoPE sections, dtype, contiguity), so the
+        # bundle capability is not a prerequisite for this kernel alone.
         return bool(
-            use_qsa_hotpath()
-            and self.attn_output_gate
+            self.attn_output_gate
             and qkv.dtype == torch.bfloat16
             and qkv.ndim == 2
             and qkv.is_contiguous()
