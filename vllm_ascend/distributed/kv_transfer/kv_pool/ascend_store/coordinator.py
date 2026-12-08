@@ -13,7 +13,10 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import replay_boundaries
 from vllm.v1.core.kv_cache_utils import BlockHash, BlockHashList, KVCacheBlock
-from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    SingleTypeKVCacheManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MambaSpec,
@@ -191,6 +194,11 @@ class AscendStoreCoordinator:
     def _verify_and_split_kv_cache_groups(self) -> None:
         attention_groups: list[tuple[KVCacheSpec, list[int], type[SingleTypeKVCacheManager]]] = []
         self.group_effective_specs: list[KVCacheSpec] = []
+        # Managers that can retain only a reachable tail instead of every block.
+        # Their external lookup must distinguish "key metadata exists" from
+        # "the blob is readable"; a plain full-attention group stays dense and
+        # is deliberately excluded from the readability RPC.
+        self.swa_group_ids: set[int] = set()
 
         for group_id, group in enumerate(self.kv_cache_groups):
             spec = _unwrap_spec(get_group_layout(group))
@@ -199,6 +207,8 @@ class AscendStoreCoordinator:
             if group_id not in self.cacheable_group_ids:
                 continue
             manager_cls = _get_manager_class(spec) if vllm_version_is("0.34.0") else group.manager_cls
+            if isinstance(manager_cls, type) and issubclass(manager_cls, SlidingWindowManager):
+                self.swa_group_ids.add(group_id)
 
             for existing_spec, group_ids, existing_cls in attention_groups:
                 same_policy = (
@@ -212,6 +222,7 @@ class AscendStoreCoordinator:
             else:
                 attention_groups.append((effective_spec, [group_id], manager_cls))
 
+        self.reachable_group_ids: set[int] = self.swa_group_ids | self.mamba_group_ids
         self.attention_groups = sorted(
             attention_groups,
             key=lambda item: not isinstance(item[0], FullAttentionSpec),
@@ -278,6 +289,103 @@ class AscendStoreCoordinator:
                 self.align_lookup_length(token_len - 1),
                 cached_block_pool,
             )
+        return self._verified_hit_boundary(hit, block_hashes, cached_block_pool, floor_tokens=hbm_hit_tokens)
+
+    def _group_manager_class(self, group_id: int) -> type[SingleTypeKVCacheManager]:
+        group = self.kv_cache_groups[group_id]
+        if vllm_version_is("0.34.0"):
+            return _get_manager_class(_unwrap_spec(get_group_layout(group)))
+        return group.manager_cls
+
+    def _group_needs_window_verification(self, group_id: int) -> bool:
+        """Only DFlash/DSpark have the leading-null window shortcut.
+
+        Their ``find_longest_cache_hit`` starts walking at ``first_block`` and
+        returns ``first_block * block_size`` even when that block is absent,
+        because a local allocation leaves the leading draft blocks null. Plain
+        SlidingWindowManager already requires the contiguous window tail, so it
+        needs no extra post-check and must not be penalized here.
+        """
+        manager_cls = self._group_manager_class(group_id)
+        return any(base.__name__ == "DFlashSlidingWindowManager" for base in getattr(manager_cls, "__mro__", ()))
+
+    def _group_sliding_window_reach(self, group_id: int) -> int:
+        manager_cls = self._group_manager_class(group_id)
+        resolve = getattr(manager_cls, "sliding_window_reach", None)
+        if resolve is None:
+            return 0
+        try:
+            return int(resolve(self.kv_cache_groups[group_id].manager_config))
+        except (AssertionError, AttributeError, TypeError):
+            return 0
+
+    def _reachable_window_boundary(
+        self,
+        hit: int,
+        block_hashes: Sequence[BlockHash],
+        cached_block_pool: ExternalCachedBlockPool,
+        *,
+        floor_tokens: int,
+    ) -> int:
+        """Largest safe boundary at or below ``hit`` for the reachable windows.
+
+        ``DFlashSlidingWindowManager.find_longest_cache_hit`` deliberately
+        returns ``first_block * block_size`` even when the first block of the
+        window is missing: its leading draft blocks are null in a normal
+        request. That shortcut is valid for HBM allocation but not for an
+        external pool. If a window block is missing, no boundary above that
+        block's start can use the window safely, so return the block start as
+        the next candidate. This jumps over a whole window instead of walking
+        one hash at a time.
+
+        Only DFlash/DSpark groups need this check; plain SWA already requires a
+        contiguous tail and Mamba state is a single checkpoint key. The cost is
+        bounded by the window length (DFlash2: 16 blocks), not by prompt length.
+        """
+        next_hit = hit
+        for group_id in self.reachable_group_ids:
+            if group_id in self.mamba_group_ids:
+                continue
+            if not self._group_needs_window_verification(group_id):
+                continue
+            window = self._group_sliding_window_reach(group_id)
+            if window <= 0:
+                continue
+            block_size = self.group_effective_block_sizes[group_id]
+            hashes = get_block_hashes(block_hashes, block_size, self.hash_block_size)
+            end = min(hit // block_size, len(hashes))
+            start = max(0, hit - window) // block_size
+            for index in range(start, end):
+                if (index + 1) * block_size <= floor_tokens:
+                    # Locally computed or HBM-resident prefix; not an external
+                    # load obligation.
+                    continue
+                if not cached_block_pool.contains(group_id, hashes[index]):
+                    next_hit = min(next_hit, index * block_size)
+                    break
+        return next_hit
+
+    def _verified_hit_boundary(
+        self,
+        hit: int,
+        block_hashes: Sequence[BlockHash],
+        cached_block_pool: ExternalCachedBlockPool,
+        *,
+        floor_tokens: int,
+    ) -> int:
+        """Lower ``hit`` until its externally reachable window is fully verified.
+
+        The manager's returned boundary is a necessary but not sufficient
+        condition for an external load. Returning only a boundary whose load
+        window is fully present guarantees the subsequent load mask addresses
+        exactly the keys the lookup already proved.
+        """
+        floor = floor_tokens // self.hash_block_size * self.hash_block_size
+        while hit > floor:
+            next_hit = self._reachable_window_boundary(hit, block_hashes, cached_block_pool, floor_tokens=floor_tokens)
+            if next_hit >= hit:
+                return hit
+            hit = max(floor, next_hit)
         return hit
 
     def load_mask(
@@ -426,13 +534,20 @@ class AscendStoreCoordinator:
         if hbm_hit_tokens > 0:
             num_hbm_hashes = min(hbm_hit_tokens // self.hash_block_size, token_len // self.hash_block_size)
             hit_hashes = _HBMPrefixBlockHashes(block_hashes, num_hbm_hashes)
+        cached_block_pool = ExternalCachedBlockPool(
+            self.hash_block_size, exists, num_hash_lookahead_tokens=self.num_hash_lookahead_tokens
+        )
         _, hit_length = self.find_longest_cache_hit(
             hit_hashes,
             token_len,
-            ExternalCachedBlockPool(
-                self.hash_block_size, exists, num_hash_lookahead_tokens=self.num_hash_lookahead_tokens
-            ),
+            cached_block_pool,
             apply_eagle=False,
+        )
+        hit_length = self._verified_hit_boundary(
+            hit_length,
+            block_hashes,
+            cached_block_pool,
+            floor_tokens=hbm_hit_tokens,
         )
         logger.debug("%s: token_len=%d hit_tokens=%d", log_context, token_len, hit_length)
         return hit_length

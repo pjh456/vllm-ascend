@@ -99,6 +99,9 @@ from vllm_ascend.utils import vllm_version_is
 SAVE_BATCH_FAILURE_POLL_INTERVAL_S = 1.0
 DRAIN_QUEUED_SAVES_TIMEOUT_S = 60.0
 DRAIN_QUEUED_SAVES_POLL_INTERVAL_S = 1.0
+# A partial hit normally validates one window; a few rounds cover a window
+# whose predecessor is also unreadable. Exhausting them falls back to a miss.
+MAX_PARTIAL_VERIFY_ROUNDS = 8
 
 
 class BaseKVPoolWorker(ABC):
@@ -1225,19 +1228,188 @@ class BaseKVPoolWorker(ABC):
             return [key]
         return self._expand_lookup_keys_by_rank([key], group_id)
 
-    def _iter_present_lookup_candidates(self, keys: list[str], variant_counts: list[int]) -> Iterator[int]:
-        """Yield a candidate's index when all of its rank keys exist."""
+    def _readable_verify_group_ids(self) -> frozenset[int]:
+        """Groups whose manager may retain only a reachable tail, not every block.
+
+        ``batch_is_exist`` proves only that key metadata/lease exists. MemCache
+        also returns it for a key allocated by an in-flight or failed PUT whose
+        blob is not readable yet (MMC logs ``size:0``; GET returns -3007
+        UNLOCKED). For such sparse groups we additionally require
+        ``batch_is_readable`` before reporting a hit, so lookup cannot promise
+        a boundary whose KV the load will fail to fetch.
+
+        Full-attention groups are intentionally excluded: they are dense, and
+        probing every prompt block for readability only adds scheduler latency
+        (issue #22107). The complexity for an included group is bounded by its
+        reachable window (e.g. DFlash2: 2048/128 = 16 candidate blocks per
+        request per rank) or one Mamba tail state, not by prompt length.
+        """
+        cached = getattr(self, "_readable_verify_groups", None)
+        if cached is not None:
+            return cached
+        coordinator = getattr(self, "cache_coordinator", None)
+        if coordinator is None:
+            # Do not cache this: the coordinator is assigned after worker init
+            # and a stale empty set would silently disable the check.
+            return frozenset()
+        ids = getattr(coordinator, "reachable_group_ids", None)
+        if ids is None:
+            ids = set(getattr(coordinator, "swa_group_ids", ())) | set(getattr(coordinator, "mamba_group_ids", ()))
+        groups = frozenset(ids)
+        self._readable_verify_groups = groups
+        return groups
+
+    def _batch_is_readable(self, keys: list[str]) -> list[bool] | None:
+        """Return per-key data readability, or None when the backend cannot tell.
+
+        ``None`` means "keep the legacy existence result" so an older/other
+        backend is not silently turned into a miss. A backend that claims
+        support but returns a malformed answer is treated as unreadable.
+        """
+        if getattr(self, "_readable_lookup_unavailable", False):
+            return None
+        check = getattr(self.m_store, "batch_is_readable", None)
+        if check is None:
+            self._readable_lookup_unavailable = True
+            return None
+        try:
+            result = check(keys)
+        except NotImplementedError:
+            self._readable_lookup_unavailable = True
+            return None
+        except Exception:
+            logger.exception(
+                "KV pool readability check failed for %d keys; treating them as unreadable.",
+                len(keys),
+            )
+            return [False] * len(keys)
+        if not isinstance(result, (list, tuple)) or len(result) != len(keys):
+            logger.warning_once(
+                "KV pool backend %s returned an incomplete readability response; "
+                "falling back to key existence for this lookup.",
+                type(self.m_store).__name__,
+            )
+            self._readable_lookup_unavailable = True
+            return None
+        return [bool(value) for value in result]
+
+    def _verify_partial_reachable_windows(
+        self,
+        present: set[tuple[int, bytes]],
+        candidates: Sequence[tuple[int, bytes]],
+        variant_counts: Sequence[int],
+        keys: Sequence[str],
+        hashes: Sequence[BlockHash],
+        hit: int,
+        *,
+        hbm_hit_tokens: int,
+    ) -> set[tuple[int, bytes]]:
+        """Drop unreadable blocks from the window ending at ``hit``.
+
+        The partial-hit path queries every hash, so running the generic
+        readability check there would scan the whole prompt for the draft group.
+        Instead verify only the reachable window the current boundary can load
+        (DFlash2: 16 blocks). If a window block is unreadable the caller drops
+        it from ``present`` and recomputes the hit, which moves to an earlier
+        boundary. At most a few windows are checked per request.
+        """
+        coordinator = self.cache_coordinator
+        if coordinator is None or hit <= hbm_hit_tokens or not present:
+            return present
+        swa_group_ids = getattr(coordinator, "swa_group_ids", None)
+        if not swa_group_ids:
+            return present
+
+        bounds_by_candidate: dict[tuple[int, bytes], tuple[int, int]] = {}
+        offset = 0
+        for index, count in enumerate(variant_counts):
+            bounds_by_candidate[candidates[index]] = (offset, offset + count)
+            offset += count
+
+        check_flat: list[str] = []
+        check_map: list[tuple[tuple[int, bytes], int, int]] = []
+        for group_id in swa_group_ids:
+            if not coordinator._group_needs_window_verification(group_id):
+                continue
+            window = coordinator._group_sliding_window_reach(group_id)
+            if window <= 0:
+                continue
+            block_size = coordinator.group_effective_block_sizes[group_id]
+            group_hashes = get_block_hashes(hashes, block_size, coordinator.hash_block_size)
+            end = min(hit // block_size, len(group_hashes))
+            start = max(0, hit - window) // block_size
+            for index in range(start, end):
+                candidate = (group_id, block_hash_to_bytes(group_hashes[index]))
+                if candidate not in present:
+                    continue
+                bounds = bounds_by_candidate.get(candidate)
+                if bounds is None:
+                    continue
+                start_key, end_key = bounds
+                check_map.append((candidate, len(check_flat), end_key - start_key))
+                check_flat.extend(keys[start_key:end_key])
+
+        if not check_flat:
+            return present
+        readable = self._batch_is_readable(check_flat)
+        if readable is None:
+            return present
+        unreadable = {candidate for candidate, start, count in check_map if not all(readable[start : start + count])}
+        return present - unreadable
+
+    def _iter_present_lookup_candidates(
+        self,
+        keys: list[str],
+        variant_counts: list[int],
+        candidate_groups: Sequence[int] | None = None,
+        *,
+        readable_groups: frozenset[int] | None = None,
+    ) -> Iterator[int]:
+        """Yield a candidate's index when all of its rank keys are usable.
+
+        Existence is the legacy predicate for dense groups. Reachability-limited
+        groups additionally require readable data; an allocated-but-unwritten
+        key is a miss, because the scheduler must not skip computation for KV
+        that the subsequent load cannot fetch.
+
+        ``candidate_groups[i]`` names the KV group for candidate ``i``. When it
+        is omitted the readability check is skipped (legacy behaviour) so a
+        caller cannot accidentally turn this into an all-group metadata scan.
+        """
         if not keys:
             return
         values = self.m_store.exists(keys)
         if values is None or len(values) != len(keys):
             raise ValueError("Incomplete Store existence response")
+
+        bounds: list[tuple[int, int]] = []
+        present: list[bool] = []
         offset = 0
-        for index, count in enumerate(variant_counts):
+        for count in variant_counts:
             end = offset + count
-            if count and all(value == 1 for value in values[offset:end]):
-                yield index
+            present.append(bool(count) and all(value == 1 for value in values[offset:end]))
+            bounds.append((offset, end))
             offset = end
+
+        verify_groups = self._readable_verify_group_ids() if readable_groups is None else readable_groups
+        if verify_groups and candidate_groups is not None:
+            check_flat: list[str] = []
+            check_map: list[tuple[int, int, int]] = []
+            for index, is_present in enumerate(present):
+                if not is_present or candidate_groups[index] not in verify_groups:
+                    continue
+                start, end = bounds[index]
+                check_map.append((index, len(check_flat), end - start))
+                check_flat.extend(keys[start:end])
+            if check_flat:
+                readable = self._batch_is_readable(check_flat)
+                if readable is not None:
+                    for index, start, count in check_map:
+                        present[index] = all(readable[start : start + count])
+
+        for index, is_present in enumerate(present):
+            if is_present:
+                yield index
 
     def _tail_key_boundaries(
         self,
@@ -1293,11 +1465,54 @@ class BaseKVPoolWorker(ABC):
                     variant_counts.append(len(variants))
             if not keys:
                 return StoreLookupResult(0)
-            present = {candidates[index] for index in self._iter_present_lookup_candidates(keys, variant_counts)}
+            # The partial path queries every hash, so DFlash groups use the
+            # window check below (bounded by the draft window, not prompt
+            # length). Other reachable groups (plain SWA tails, Mamba state)
+            # have only a few candidates and keep the generic readability check.
+            partial_window_groups = {
+                group_id
+                for group_id in getattr(coordinator, "swa_group_ids", ())
+                if coordinator._group_needs_window_verification(group_id)
+            }
+            generic_readable_groups = self._readable_verify_group_ids() - partial_window_groups
+            present = {
+                candidates[index]
+                for index in self._iter_present_lookup_candidates(
+                    keys,
+                    variant_counts,
+                    candidate_groups=[group for group, _ in candidates],
+                    readable_groups=generic_readable_groups,
+                )
+            }
             pool = ExternalCachedBlockPool(
                 self.hash_block_size, present, num_hash_lookahead_tokens=coordinator.num_hash_lookahead_tokens
             )
             hit = coordinator.find_partial_hit_tokens(hashes, token_len, pool, hbm_hit_tokens=hbm_hit_tokens)
+            for _ in range(MAX_PARTIAL_VERIFY_ROUNDS):
+                if hit <= hbm_hit_tokens or not present:
+                    break
+                verified = self._verify_partial_reachable_windows(
+                    present,
+                    candidates,
+                    variant_counts,
+                    keys,
+                    hashes,
+                    hit,
+                    hbm_hit_tokens=hbm_hit_tokens,
+                )
+                if verified == present:
+                    break
+                present = verified
+                # Rebuild the same pool as above so the re-arbitrated hit keeps
+                # upstream's lookahead semantics across verification rounds.
+                pool = ExternalCachedBlockPool(
+                    self.hash_block_size, present, num_hash_lookahead_tokens=coordinator.num_hash_lookahead_tokens
+                )
+                hit = coordinator.find_partial_hit_tokens(hashes, token_len, pool, hbm_hit_tokens=hbm_hit_tokens)
+            else:
+                # Could not find a fully readable window; recompute instead of
+                # reporting a hit whose load would be incomplete.
+                return StoreLookupResult(0)
             if hit <= hbm_hit_tokens:
                 return StoreLookupResult(hit)
             return StoreLookupResult(hit, self._tail_key_boundaries(coordinator, hashes, hit, pool))
@@ -1325,7 +1540,14 @@ class BaseKVPoolWorker(ABC):
                 chunk_hashes.append(chunk_hash)
                 variant_counts.append(len(variants))
 
-            present = [chunk_hashes[index] for index in self._iter_present_lookup_candidates(keys, variant_counts)]
+            present = [
+                chunk_hashes[index]
+                for index in self._iter_present_lookup_candidates(
+                    keys,
+                    variant_counts,
+                    candidate_groups=[group_id] * len(variant_counts),
+                )
+            ]
 
             logger.debug(
                 "KV pool coordinator lookup group=%d token_len=%d keys=%d exists_chunks=%d sample_keys=%s",
