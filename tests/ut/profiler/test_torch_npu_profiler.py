@@ -111,6 +111,7 @@ class TestTorchNPUProfilerWrapper(TestBase):
         self.assertEqual(profile_kwargs["activities"], ["CPU", "NPU"])
         self.assertTrue(profile_kwargs["profile_memory"])
         self.assertEqual(profile_kwargs["with_modules"], True)
+        self.assertEqual(profile_kwargs["with_stack"], True)
         self.assertEqual(profile_kwargs["on_trace_ready"], mock_trace_handler_instance)
         self.assertEqual(result, mock_profiler_instance)
 
@@ -182,6 +183,7 @@ class TestTorchNPUProfilerWrapper(TestBase):
         profiler_config = ProfilerConfig(
             profiler="torch",
             torch_profiler_dir="/path/to/traces",
+            torch_profiler_with_stack=False,
         )
         mock_export_type.Text = "Text"
         mock_profiler_level.Level1 = "Level1"
@@ -193,6 +195,9 @@ class TestTorchNPUProfilerWrapper(TestBase):
         TorchNPUProfilerWrapper._create_profiler(profiler_config, "test_trace")
 
         mock_profile.assert_called_once()
+        profile_kwargs = mock_profile.call_args.kwargs
+        self.assertFalse(profile_kwargs["with_modules"])
+        self.assertFalse(profile_kwargs["with_stack"])
 
     @patch("vllm_ascend.profiler.torch_npu_profiler.get_ascend_config")
     def test_create_profiler_config_enables_msmonitor(self, mock_get_ascend_config):
