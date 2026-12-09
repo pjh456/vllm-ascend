@@ -63,6 +63,9 @@ class PreemptedRequestState:
     load_start_tokens: int = 0
     ready: bool = False
     finished: bool = False
+    # Core frees the request's KV blocks when a pending-H2D request is
+    # preempted again; cleanup must not free the same ids a second time.
+    load_blocks_freed_by_core: bool = False
 
 
 class PreemptOffloadScheduler:
@@ -256,6 +259,19 @@ class PreemptOffloadScheduler:
             self._cleanup_preempt_cache_request(request.request_id)
             return 0, False
 
+        if not self._validate_preempt_load_state(request, state, num_computed_tokens, hit_length):
+            # update_state_after_alloc() is called unguarded from inside
+            # Scheduler.schedule(); an exception there kills EngineCore. Drop
+            # the offload state here instead and degrade to a plain local
+            # cache miss (the request recomputes its own KV).
+            logger.warning(
+                "Skip preempt offload H2D for request %s: state cannot be mapped; "
+                "dropping the offload copy and recomputing locally.",
+                request.request_id,
+            )
+            self._cleanup_preempt_cache_request(request.request_id)
+            return 0, False
+
         state.load_start_tokens = num_computed_tokens
         logger.debug(
             "Recompute offload cache hit for request %s: load_start=%d, load_tokens=%d, stored_tokens=%d.",
@@ -265,6 +281,64 @@ class PreemptOffloadScheduler:
             state.num_computed_tokens,
         )
         return hit_length, True
+
+    def _validate_preempt_load_state(
+        self,
+        request: "Request",
+        state: PreemptedRequestState,
+        load_start_tokens: int,
+        num_external_tokens: int,
+    ) -> bool:
+        """Check that the H2D mapping can be produced without needing GPU ids.
+
+        ``_prepare_preempt_load_after_alloc`` mirrors this arithmetic with the
+        freshly allocated GPU blocks. Anything that would raise there on the
+        CPU-side state (group count, offset/range fit) is rejected here, while
+        the scheduler can still choose a normal local recompute instead of
+        crashing inside ``schedule()``.
+        """
+        load_end_tokens = min(
+            load_start_tokens + num_external_tokens,
+            state.num_computed_tokens,
+        )
+        if load_end_tokens <= load_start_tokens:
+            return False
+
+        groups = self.cpu_kv_cache_config.kv_cache_groups
+        if len(state.cpu_block_ids) != len(groups):
+            logger.warning(
+                "Preempt offload state %s has %d CPU groups, cache config has %d.",
+                state.req_id,
+                len(state.cpu_block_ids),
+                len(groups),
+            )
+            return False
+
+        mapped_blocks = 0
+        for g, group_cpu_ids in enumerate(state.cpu_block_ids):
+            group_layout = get_group_layout(groups[g])
+            if self._group_is_mamba[g]:
+                accept_token_idx = self.num_spec_tokens - (
+                    state.num_computed_tokens - request.num_tokens + 1
+                )
+                if not (0 <= accept_token_idx < len(group_cpu_ids)) or group_cpu_ids[accept_token_idx] <= 0:
+                    return False
+                mapped_blocks += 1
+                if self._group_has_mamba_conv[g] and (not group_cpu_ids or group_cpu_ids[0] <= 0):
+                    return False
+            elif is_circular_kv_cache_spec(group_layout):
+                if len(group_cpu_ids) != 1 or group_cpu_ids[0] <= 0:
+                    return False
+                mapped_blocks += 1
+            else:
+                group_block_size = resolve_dcp_kv_block_size(group_layout, self.dcp_world_size)
+                start_block = load_start_tokens // group_block_size
+                end_block = min(len(group_cpu_ids), cdiv(load_end_tokens, group_block_size))
+                if end_block < start_block:
+                    return False
+                mapped_blocks += sum(1 for block_idx in range(start_block, end_block) if group_cpu_ids[block_idx] > 0)
+
+        return mapped_blocks > 0
 
     def update_state_after_alloc(
         self,
@@ -293,6 +367,18 @@ class PreemptOffloadScheduler:
         num_computed_tokens: int,
     ) -> bool:
         if request.request_id in self._preempted_req_states:
+            state = self._preempted_req_states[request.request_id]
+            if state.load_transfer_meta is not None:
+                # Core is about to free this request's GPU blocks, but the
+                # pending H2D still references them. Bounce the request to P
+                # instead of returning True, and mark the ids as freed so
+                # cleanup does not free them a second time.
+                logger.error(
+                    "Re-preempt while H2D is pending for %s; bouncing to P to avoid a double free.",
+                    request.request_id,
+                )
+                state.load_blocks_freed_by_core = True
+                return False
             return True
         return self._create_preempt_state(
             request.request_id,
@@ -313,6 +399,7 @@ class PreemptOffloadScheduler:
         group_gpu_blocks: list[list[KVCacheBlock | None]] = []
         group_gpu_hashes: list[list[BlockHashWithGroupId | None]] = []
         missing_hashes: set[BlockHashWithGroupId] = set()
+        reused_cpu_blocks: list[KVCacheBlock] = []
         num_unhashed = 0
         num_mamba_blocks = 0
 
@@ -355,26 +442,36 @@ class PreemptOffloadScheduler:
                     effective_hashes.append(block_hash)
                     if block_hash is None:
                         num_unhashed += 1
-                    elif (
-                        self.cpu_block_pool.cached_block_hash_to_block.get_one_block(block_hash) is None
-                        and block_hash not in self._pending_hash_blocks
-                    ):
-                        missing_hashes.add(block_hash)
+                    else:
+                        cpu_block = self.cpu_block_pool.cached_block_hash_to_block.get_one_block(block_hash)
+                        if cpu_block is not None:
+                            # A free cached hit is still an eviction candidate
+                            # until it is touched.
+                            reused_cpu_blocks.append(cpu_block)
+                        elif block_hash not in self._pending_hash_blocks:
+                            missing_hashes.add(block_hash)
             group_gpu_blocks.append(gpu_blocks)
             group_gpu_hashes.append(effective_hashes)
 
         num_needed = num_unhashed + len(missing_hashes) + num_mamba_blocks
         if not any(any(gpu_block is not None for gpu_block in group) for group in group_gpu_blocks):
             return False
-        if num_needed > self.cpu_block_pool.get_num_free_blocks():
+        # Cached hits with ref_cnt == 0 still sit on the free queue. Reserve
+        # them alongside the misses, then touch them before allocating so the
+        # miss allocation cannot evict a block used by this same request.
+        num_free_hits = len({block.block_id for block in reused_cpu_blocks if block.ref_cnt == 0})
+        num_to_reserve = num_needed + num_free_hits
+        if num_to_reserve > self.cpu_block_pool.get_num_free_blocks():
             logger.warning(
-                "Skip preempt offload for request %s: CPU cache has %d free blocks, but %d new blocks are required.",
+                "Skip preempt offload for request %s: CPU cache has %d free blocks, but %d blocks must be reserved.",
                 req_id,
                 self.cpu_block_pool.get_num_free_blocks(),
-                num_needed,
+                num_to_reserve,
             )
             return False
 
+        if reused_cpu_blocks:
+            self.cpu_block_pool.touch(reused_cpu_blocks)
         cpu_block_iter = iter(self.cpu_block_pool.get_new_blocks(num_needed))
         cpu_block_ids_by_group: list[list[int]] = []
         store_gpu_block_ids: list[int] = []
@@ -392,16 +489,14 @@ class PreemptOffloadScheduler:
 
                 if block_hash is not None:
                     cpu_block = self.cpu_block_pool.cached_block_hash_to_block.get_one_block(block_hash)
-                    if cpu_block is not None:
-                        self.cpu_block_pool.touch([cpu_block])
-                    else:
+                    if cpu_block is None:
                         cpu_block = self._pending_hash_blocks.get(block_hash)
                         if cpu_block is not None:
                             self.cpu_block_pool.touch([cpu_block])
                             waiting_for_store = True
                         else:
                             cpu_block = next(cpu_block_iter)
-                            cpu_block._block_hash = block_hash
+                            cpu_block.set_block_hash(block_hash)
                             self._pending_hash_blocks[block_hash] = cpu_block
                             store_gpu_block_ids.append(gpu_block.block_id)
                             store_cpu_block_ids.append(cpu_block.block_id)
@@ -599,10 +694,48 @@ class PreemptOffloadScheduler:
         )
         return True
 
+    def _reconcile_store_ready_states(self) -> None:
+        """Flip states whose store completed via another request's event.
+
+        A state whose hashes were all already in ``_pending_hash_blocks``
+        produces an empty store transfer, so it owns no store event and would
+        otherwise stay ``ready=False`` forever (the request is then skipped on
+        every schedule and ``reset_cache`` refuses forever). A hash only enters
+        ``cached_block_hash_to_block`` after every worker reported, so a
+        visible hash means the copy is complete.
+        """
+        for state in self._preempted_req_states.values():
+            if state.ready or state.load_transfer_meta is not None:
+                continue
+            if state.store_event is not None and state.store_event in self._preempt_store_event_to_blocks:
+                continue
+            # The first build_connector_meta() after preemption has not assigned
+            # an event yet; its D2H writes are still pending for every block,
+            # including unhashed ones whose block_hash is None.
+            if state.store_event is None and state.store_transfer_meta.gpu_block_ids:
+                continue
+            hashes = [
+                self.cpu_block_pool.blocks[cid].block_hash
+                for group in state.cpu_block_ids
+                for cid in group
+                if cid > 0
+            ]
+            if all(
+                block_hash is None
+                or self.cpu_block_pool.cached_block_hash_to_block.get_one_block(block_hash) is not None
+                for block_hash in hashes
+            ):
+                state.ready = True
+                logger.info(
+                    "Preempt offload state %s became ready via reconcile.",
+                    state.req_id,
+                )
+
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,
     ) -> PreemptOffloadMetadata:
+        self._reconcile_store_ready_states()
         store_event = -1
         store_gpu, store_cpu, store_req_ids = self._prepare_preempt_store_specs()
         if store_gpu:
@@ -683,6 +816,7 @@ class PreemptOffloadScheduler:
                 state.ready = True
                 if state.finished:
                     self._cleanup_preempt_cache_request(req_id)
+        self._reconcile_store_ready_states()
 
     def has_pending_transfers(self) -> bool:
         return bool(
@@ -741,10 +875,16 @@ class PreemptOffloadScheduler:
                     self._preempt_load_event_to_reqs.pop(state.load_event, None)
 
         if state.load_transfer_meta is not None:
-            assert self._gpu_block_pool is not None
-            self._gpu_block_pool.free_blocks(
-                self._gpu_block_pool.blocks[block_id] for block_id in state.load_transfer_meta.gpu_block_ids
-            )
+            if state.load_blocks_freed_by_core:
+                logger.warning(
+                    "Skipping GPU block free for %s: core already freed them after a re-preempt.",
+                    req_id,
+                )
+            else:
+                assert self._gpu_block_pool is not None
+                self._gpu_block_pool.free_blocks(
+                    self._gpu_block_pool.blocks[block_id] for block_id in state.load_transfer_meta.gpu_block_ids
+                )
         self._cleanup_preempt_cache_request(req_id)
 
     def _cleanup_preempt_cache_request(self, req_id: str) -> None:

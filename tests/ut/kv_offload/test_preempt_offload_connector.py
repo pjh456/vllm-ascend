@@ -11,6 +11,7 @@ import pytest
 import torch
 from vllm.config import ParallelConfig
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.outputs import KVConnectorOutput
 
@@ -176,6 +177,14 @@ def test_preempt_offload_connector_capacity_priority():
 def test_preempt_offload_connector_scheduler_get_num_new_matched_tokens_states():
     scheduler = PreemptOffloadScheduler.__new__(PreemptOffloadScheduler)
     scheduler.dcp_world_size = 1
+    scheduler.num_spec_tokens = 0
+    scheduler._group_is_mamba = [False]
+    scheduler._group_has_mamba_conv = [False]
+    scheduler.cpu_kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16, dcp_sharded=False))
+        ]
+    )
     scheduler._preempted_req_states = {}
     scheduler._cleanup_preempt_cache_request = MagicMock()
     request = SimpleNamespace(request_id="req-1", num_tokens=10)
@@ -1380,3 +1389,174 @@ def test_pcp_offload_local_round_trip_waits_for_all_workers(pcp, tp, pp, dcp, sh
     )
     scheduler._process_preempt_store_event.assert_called_once_with(5)
     assert scheduler._store_event_pending_counts == {}
+
+
+def _make_plain_offload_scheduler(*, enable_caching: bool = True) -> PreemptOffloadScheduler:
+    scheduler = PreemptOffloadScheduler.__new__(PreemptOffloadScheduler)
+    scheduler.dcp_world_size = 1
+    scheduler.num_spec_tokens = 0
+    scheduler.enable_offload_prefix_caching = enable_caching
+    scheduler._group_is_sliding_window = [False]
+    scheduler._group_is_mamba = [False]
+    scheduler._group_has_mamba_conv = [False]
+    scheduler.cpu_kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16, dcp_sharded=False))
+        ]
+    )
+    scheduler._pending_hash_blocks = {}
+    scheduler._preempted_req_states = {}
+    return scheduler
+
+
+def test_preempt_offload_reserves_free_cached_hits_with_real_block_pool():
+    scheduler = _make_plain_offload_scheduler()
+    pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=16)
+    hit = pool.get_new_blocks(1)[0]
+    hit.set_block_hash("hash-a")
+    pool.cached_block_hash_to_block.insert("hash-a", hit)
+    pool.free_blocks([hit])
+    assert hit.ref_cnt == 0
+    free_before = pool.get_num_free_blocks()
+
+    scheduler.cpu_block_pool = pool
+    scheduler._gpu_block_pool = SimpleNamespace(
+        blocks={
+            20: SimpleNamespace(block_id=20, block_hash="hash-a"),
+            21: SimpleNamespace(block_id=21, block_hash="hash-b"),
+        },
+        touch=MagicMock(),
+    )
+
+    assert scheduler._create_preempt_state("req", ([20, 21],), 32)
+    state = scheduler._preempted_req_states["req"]
+
+    # The cached hit was reserved (touched) before the miss was allocated, so
+    # the miss cannot evict it and the iterator is not over-consumed.
+    assert state.cpu_block_ids[0][0] == hit.block_id
+    assert hit.ref_cnt == 1
+    assert state.ready is False
+    assert state.store_transfer_meta.gpu_block_ids == [21]
+    assert state.store_transfer_meta.cpu_block_ids == [state.cpu_block_ids[0][1]]
+    assert state.cpu_block_ids[0][1] != hit.block_id
+    assert pool.get_num_free_blocks() == free_before - 2
+    assert "hash-b" in scheduler._pending_hash_blocks
+
+    allocated = pool.get_new_blocks(3)
+    assert {block.block_id for block in allocated}.isdisjoint({hit.block_id, state.cpu_block_ids[0][1]})
+
+
+def test_preempt_offload_reconciler_marks_empty_store_state_ready():
+    scheduler = _make_plain_offload_scheduler()
+    scheduler._preempt_store_event_to_blocks = {}
+    state = PreemptedRequestState(
+        req_id="shared",
+        cpu_block_ids=([5],),
+        num_computed_tokens=16,
+        store_transfer_meta=TransferMeta([], []),
+        ready=False,
+    )
+    scheduler._preempted_req_states = {"shared": state}
+    cpu_block = SimpleNamespace(block_hash="hash-x")
+    cached = MagicMock(return_value=None)
+    scheduler.cpu_block_pool = SimpleNamespace(
+        blocks={5: cpu_block},
+        cached_block_hash_to_block=SimpleNamespace(get_one_block=cached),
+    )
+
+    scheduler._reconcile_store_ready_states()
+    assert state.ready is False
+
+    cached.return_value = cpu_block
+    scheduler._reconcile_store_ready_states()
+    assert state.ready is True
+
+
+def test_preempt_offload_reconciler_waits_for_unemitted_store():
+    scheduler = _make_plain_offload_scheduler()
+    scheduler._preempt_store_event_to_blocks = {}
+    state = PreemptedRequestState(
+        req_id="pending",
+        cpu_block_ids=([5],),
+        num_computed_tokens=16,
+        store_transfer_meta=TransferMeta([10], [5]),
+        ready=False,
+        store_event=None,
+    )
+    scheduler._preempted_req_states = {"pending": state}
+    scheduler.cpu_block_pool = SimpleNamespace(
+        blocks={5: SimpleNamespace(block_hash=None)},
+        cached_block_hash_to_block=SimpleNamespace(get_one_block=MagicMock(return_value=None)),
+    )
+
+    # Unhashed blocks have block_hash=None, but their D2H write has not even
+    # been handed to the worker yet; the reconciler must not call them ready.
+    scheduler._reconcile_store_ready_states()
+    assert state.ready is False
+
+
+def test_preempt_offload_repreempt_while_h2d_pending_frees_once():
+    scheduler = _make_plain_offload_scheduler()
+    state = PreemptedRequestState(
+        req_id="req",
+        cpu_block_ids=([4, 5],),
+        num_computed_tokens=32,
+        store_transfer_meta=TransferMeta([20, 21], [4, 5]),
+        load_event=2,
+        load_transfer_meta=TransferMeta([10, 11], [4, 5]),
+        ready=True,
+    )
+    scheduler._preempted_req_states = {"req": state}
+    scheduler._preempt_load_event_to_reqs = {2: ["req"]}
+    scheduler._gpu_block_pool = SimpleNamespace(
+        blocks={10: "gpu10", 11: "gpu11"},
+        free_blocks=MagicMock(),
+    )
+    scheduler._cleanup_preempt_cache_request = MagicMock()
+
+    assert scheduler.update_state_before_preempt(SimpleNamespace(request_id="req"), ([10, 11],), 32) is False
+    assert state.load_blocks_freed_by_core is True
+
+    scheduler._cleanup_preempt_load_request("req")
+    scheduler._gpu_block_pool.free_blocks.assert_not_called()
+    scheduler._cleanup_preempt_cache_request.assert_called_once_with("req")
+
+
+def test_preempt_offload_drops_unmappable_state_instead_of_raising():
+    scheduler = _make_plain_offload_scheduler()
+    scheduler._cleanup_preempt_cache_request = MagicMock()
+    scheduler._preempted_req_states = {
+        "req": PreemptedRequestState(
+            req_id="req",
+            cpu_block_ids=([0],),
+            num_computed_tokens=8,
+            store_transfer_meta=TransferMeta([20], [0]),
+            ready=True,
+        )
+    }
+
+    # A ready state whose CPU ids cannot cover the load would make
+    # update_state_after_alloc raise inside schedule(); drop it up front.
+    assert scheduler.get_num_new_matched_tokens(
+        SimpleNamespace(request_id="req", num_tokens=10), 0
+    ) == (0, False)
+    scheduler._cleanup_preempt_cache_request.assert_called_once_with("req")
+
+
+def test_preempt_offload_drops_state_with_group_count_mismatch():
+    scheduler = _make_plain_offload_scheduler()
+    scheduler._cleanup_preempt_cache_request = MagicMock()
+    scheduler._preempted_req_states = {
+        "req": PreemptedRequestState(
+            req_id="req",
+            cpu_block_ids=([1], [2]),
+            num_computed_tokens=8,
+            store_transfer_meta=TransferMeta([20, 21], [1, 2]),
+            ready=True,
+        )
+    }
+
+    assert scheduler.get_num_new_matched_tokens(
+        SimpleNamespace(request_id="req", num_tokens=10), 0
+    ) == (0, False)
+    scheduler._cleanup_preempt_cache_request.assert_called_once_with("req")
