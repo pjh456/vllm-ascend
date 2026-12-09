@@ -647,6 +647,14 @@ class MemcacheBackend(Backend):
             pending = [index for index, code in enumerate(result) if code in _TRANSIENT_GET_ERROR_CODES]
             if not pending:
                 break
+            logger.info(
+                "Memcache GET hit %d transient key(s) (codes=%s) on attempt %d/%d; retrying after %dms",
+                len(pending),
+                sorted({result[index] for index in pending}),
+                attempt + 1,
+                attempts,
+                base_ms * (2**attempt),
+            )
             time.sleep(base_ms * (2**attempt) / 1000.0)
             retried = issue(pending)
             if retried is None or len(retried) != len(pending):
