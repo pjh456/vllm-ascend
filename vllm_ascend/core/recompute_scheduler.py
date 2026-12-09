@@ -1169,7 +1169,8 @@ class RecomputeScheduler(Scheduler):
             model_runner_output,
         )
         recomputed_by_client: dict[int, list[EngineCoreOutput]] = {}
-        for req_info in getattr(scheduler_output, "recomputed_reqs", None) or []:
+        scheduler_recomputed = getattr(scheduler_output, "recomputed_reqs", None)
+        for req_info in scheduler_recomputed or []:
             logger.warning(
                 "Recompute triggered for request %s.",
                 req_info.request_id,
@@ -1188,6 +1189,13 @@ class RecomputeScheduler(Scheduler):
                 EngineCoreOutputs(),
             )
             client_outputs.outputs[0:0] = recomputed_outputs
+        # The recompute signal is one-shot: emit it exactly once per scheduling
+        # step. The proxy reuses one request id for every retry, so a signal
+        # that survives into a later step would drive an unbounded retry loop.
+        if getattr(self, "_recomputed_reqs", None) is not None:
+            self._recomputed_reqs = []
+        if scheduler_recomputed is not None:
+            scheduler_recomputed.clear()
         return outputs
 
 

@@ -301,6 +301,35 @@ def test_recomputed_output_precedes_regular_output():
     assert outputs[0].outputs[0].stop_reason == "recomputed"
 
 
+def test_recomputed_output_is_emitted_once():
+    scheduler = RecomputeScheduler.__new__(RecomputeScheduler)
+    scheduler._recomputed_reqs = [RecomputeReqInfo("recompute-once", 0)]
+    scheduler_output = SimpleNamespace(recomputed_reqs=scheduler._recomputed_reqs)
+
+    def _upstream_update(*args, **kwargs):
+        return {
+            0: EngineCoreOutputs(
+                outputs=[EngineCoreOutput(request_id="regular-request", new_token_ids=[1])]
+            )
+        }
+
+    with patch.object(Scheduler, "update_from_output", side_effect=_upstream_update):
+        first = scheduler.update_from_output(scheduler_output, MagicMock())
+        second = scheduler.update_from_output(scheduler_output, MagicMock())
+
+    assert [output.request_id for output in first[0].outputs] == [
+        "recompute-once",
+        "regular-request",
+    ]
+    assert first[0].outputs[0].stop_reason == "recomputed"
+    # The signal must not survive into a later step: the proxy reuses the
+    # request id, so a re-emitted "recomputed" would loop forever.
+    assert [output.request_id for output in second[0].outputs] == [
+        "regular-request",
+    ]
+    assert scheduler._recomputed_reqs == []
+
+
 def test_recompute_scheduler_variants_keep_offload_preemption():
     assert issubclass(AsyncRecomputeScheduler, RecomputeScheduler)
     assert issubclass(DyntraLBRecomputeScheduler, RecomputeScheduler)
