@@ -1154,7 +1154,11 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
         self._invalidate_failed_request_blocks(requests)
         # Publish failure and receive completion together for scheduler polling.
         with self.done_task_lock:
-            self.failed_requests.update(request.req_id for request in requests if len(request.block_ids_by_group) > 1)
+            # Record every failed receive, including single-group (dense) loads:
+            # the scheduler pairs `failed_requests` with `finished_requests` to
+            # bounce the request back to prefill. Filtering dense groups left
+            # unpaired failures behind, which surfaced as HTTP 500.
+            self.failed_requests.update(request.req_id for request in requests)
             self.finished_requests.update(request.req_id for request in requests)
 
     def get_and_clear_receive_results(

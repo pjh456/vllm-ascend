@@ -105,6 +105,16 @@ def require_hisparse_host_tcp() -> None:
 
 MEMCACHE_THREAD_START_WAIT_S = 0.1
 _HISPARSE_GET_MAX_BYTES = 256 * 1024 * 1024
+# Transient MemCache GET codes meaning "key visible, value not published yet"
+# (-3007 UNLOCKED) or a short-lived lease/lookup race (-3006/-3005).
+_TRANSIENT_GET_ERROR_CODES = frozenset({-3007, -3006, -3005})
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
 
 # memfabric (hybm) validates the host Ascend driver against its internal
 # minimum-version whitelist at store init time. The Innerversion field is read
@@ -411,15 +421,19 @@ class MemcacheBackend(Backend):
             for end in range(len(keys) + 1):
                 key_bytes = sum(sizes[end]) if end < len(keys) else 0
                 if end > begin and (end == len(keys) or batch_bytes + key_bytes > _HISPARSE_GET_MAX_BYTES):
-                    result.extend(
-                        require_aligned_batch_results(
-                            "HiSparse Memcache GET",
-                            keys[begin:end],
-                            self.store.batch_get_into_layers(
-                                keys[begin:end], addrs[begin:end], sizes[begin:end], direction.value
-                            ),
-                        )
+                    chunk_keys = keys[begin:end]
+                    chunk_addrs = addrs[begin:end]
+                    chunk_sizes = sizes[begin:end]
+                    chunk_result = self._retry_transient_get(
+                        chunk_keys,
+                        lambda indices: self.store.batch_get_into_layers(
+                            [chunk_keys[i] for i in indices],
+                            [chunk_addrs[i] for i in indices],
+                            [chunk_sizes[i] for i in indices],
+                            direction.value,
+                        ),
                     )
+                    result.extend(require_aligned_batch_results("HiSparse Memcache GET", chunk_keys, chunk_result))
                     begin, batch_bytes = end, 0
                 batch_bytes += key_bytes
             return result
@@ -525,7 +539,17 @@ class MemcacheBackend(Backend):
             return None
         assert self.store is not None
         try:
-            res = self.store.batch_get_into(keys, addrs, sizes, direction)
+            res = self._retry_transient_get(
+                keys,
+                lambda indices: self.store.batch_get_into(
+                    [keys[i] for i in indices],
+                    [addrs[i] for i in indices],
+                    [sizes[i] for i in indices],
+                    direction,
+                ),
+            )
+            if res is None:
+                return None
             failed_codes = [int(value) for value in res if value != 0]
             failed_count = len(failed_codes)
             if failed_count:
@@ -604,6 +628,33 @@ class MemcacheBackend(Backend):
         assert self.store is not None
         return self.store.batch_write_finish(keys, results)
 
+    def _retry_transient_get(self, keys: list[str], issue) -> list[int] | None:
+        """Re-issue GETs whose value blob is still being published.
+
+        ``-3007`` (SMEM_STORE_BACKEND_CODE_UNLOCKED) means the key metadata is
+        visible but the blob has not been published yet. That is expected while
+        an asynchronous prefill PUT is still copying, so a few short backoff
+        retries turn the race into a normal hit instead of a hard receive
+        failure (which surfaces as HTTP 500).
+        """
+        attempts = max(0, _env_int("VLLM_ASCEND_MC_GET_RETRIES", 3))
+        base_ms = max(1, _env_int("VLLM_ASCEND_MC_GET_RETRY_BASE_MS", 10))
+        result = issue(list(range(len(keys))))
+        if result is None or len(result) != len(keys) or attempts == 0:
+            return result
+        result = [int(code) for code in result]
+        for attempt in range(attempts):
+            pending = [index for index, code in enumerate(result) if code in _TRANSIENT_GET_ERROR_CODES]
+            if not pending:
+                break
+            time.sleep(base_ms * (2**attempt) / 1000.0)
+            retried = issue(pending)
+            if retried is None or len(retried) != len(pending):
+                break
+            for index, code in zip(pending, retried):
+                result[index] = int(code)
+        return result
+
     def get(
         self,
         key: list[str],
@@ -625,7 +676,17 @@ class MemcacheBackend(Backend):
             return
         assert self.store is not None
         try:
-            res = self.store.batch_get_into_layers(key, addr, size, MmcDirect.COPY_G2L.value)
+            res = self._retry_transient_get(
+                key,
+                lambda indices: self.store.batch_get_into_layers(
+                    [key[i] for i in indices],
+                    [addr[i] for i in indices],
+                    [size[i] for i in indices],
+                    MmcDirect.COPY_G2L.value,
+                ),
+            )
+            if res is None:
+                return None
             failed_codes = [int(value) for value in res if value != 0]
             failed_count = len(failed_codes)
             if failed_count:
