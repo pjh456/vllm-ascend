@@ -39,7 +39,7 @@ from vllm.v1.engine import (
     EngineCoreOutputs,
     FinishReason,
 )
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.utils import record_function_or_nullcontext
 
@@ -204,6 +204,62 @@ class RecomputeScheduler(Scheduler):
             request.request_id,
             request.client_index,
         )
+
+    def _handle_failed_recving(self, failed_req_ids: set[str]) -> set[str]:
+        """Bounce a failed remote KV load back to P instead of failing it.
+
+        ``kv_load_failure_policy`` stays ``fail`` for hybrid models: core's
+        local recompute path would re-prefill on the decode node, which cannot
+        restore GDN/Mamba state. Reuse the proven ``recomputed`` signal so the
+        proxy re-prefills with the already generated tokens.
+
+        Only requests that are also reported in ``finished_recving`` are
+        bounced. Mooncake V2 always reports both for the same request; a
+        connector that can report a failure without a completion (e.g. an
+        unproven AscendStore path) keeps the old FINISHED_ERROR behavior, so a
+        missing late completion cannot leak the request's blocks.
+        """
+        if getattr(self, "recompute_kv_load_failures", False):
+            # Local recompute is invalid for hybrid caches; keep core's policy.
+            return super()._handle_failed_recving(failed_req_ids)
+
+        finished = getattr(self, "_current_finished_recving", set())
+        deferred: set[str] = set()
+        for req_id in failed_req_ids:
+            if req_id not in finished:
+                deferred.add(req_id)
+                continue
+            request = self.requests.get(req_id)
+            if request is None or request.is_finished():
+                continue
+            if request.status != RequestStatus.WAITING_FOR_REMOTE_KVS:
+                deferred.add(req_id)
+                continue
+            # Finish now (still before core's finished-processing) and emit the
+            # one-shot signal from update_from_output: an idle engine would
+            # never reach the next schedule() to flush _recomputed_reqs.
+            self._finish_recomputed_request(request)
+            info = self._recomputed_reqs.pop()
+            self._pending_recompute_outputs.setdefault(info.client_index, []).append(
+                EngineCoreOutput(
+                    request_id=info.request_id,
+                    new_token_ids=[],
+                    finish_reason=FinishReason.STOP,
+                    stop_reason="recomputed",
+                )
+            )
+            logger.warning(
+                "[PD-RECOMPUTE] Remote KV load failed for %s; bouncing to P.",
+                req_id,
+            )
+        if not deferred:
+            return set()
+        logger.warning(
+            "KV load failed without a matching finished_recving for %d request(s); "
+            "using the core failure path to avoid a block leak.",
+            len(deferred),
+        )
+        return super()._handle_failed_recving(deferred)
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
@@ -1071,11 +1127,31 @@ class RecomputeScheduler(Scheduler):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
-        outputs = super().update_from_output(
-            scheduler_output,
-            model_runner_output,
-        )
+        if getattr(self, "_pending_recompute_outputs", None) is None:
+            self._pending_recompute_outputs = {}
+        if getattr(self, "_recomputed_reqs", None) is None:
+            self._recomputed_reqs = []
+        # _handle_failed_recving runs inside super(); give it the completed set
+        # from the same connector output so it can tell a Mooncake failure
+        # (failed and finished reported together) from an unpaired one.
+        kv_connector_output = getattr(model_runner_output, "kv_connector_output", None)
+        if isinstance(kv_connector_output, KVConnectorOutput):
+            self._current_finished_recving = set(kv_connector_output.finished_recving or ())
+        else:
+            self._current_finished_recving = set()
+        try:
+            outputs = super().update_from_output(
+                scheduler_output,
+                model_runner_output,
+            )
+        finally:
+            self._current_finished_recving = set()
         recomputed_by_client: dict[int, list[EngineCoreOutput]] = {}
+        # Failed-recving bounces are emitted from this step because the request
+        # is already finished: there is no next schedule() to flush them.
+        if self._pending_recompute_outputs:
+            recomputed_by_client.update(self._pending_recompute_outputs)
+            self._pending_recompute_outputs = {}
         scheduler_recomputed = getattr(scheduler_output, "recomputed_reqs", None)
         for req_info in scheduler_recomputed or []:
             logger.warning(

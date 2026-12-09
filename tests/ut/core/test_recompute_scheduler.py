@@ -7,7 +7,8 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs
+from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
+from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 
 from tests.ut.core.test_dyntra_lb_scheduler import create_dyntra_lb_scheduler, make_dyntra_test_config
@@ -328,6 +329,91 @@ def test_recomputed_output_is_emitted_once():
         "regular-request",
     ]
     assert scheduler._recomputed_reqs == []
+
+
+def test_failed_recving_bounces_to_p_and_late_finish_frees():
+    scheduler = _make_schedule_test_scheduler()
+    scheduler.recompute_kv_load_failures = False
+    request = create_request(request_id=7, do_remote_prefill=True)
+    scheduler.requests[request.request_id] = request
+    request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    scheduler._current_finished_recving = {request.request_id}
+    scheduler._pending_recompute_outputs = {}
+    scheduler._recomputed_reqs = []
+
+    affected = scheduler._handle_failed_recving({request.request_id})
+
+    assert affected == set()
+    assert request.status == RequestStatus.FINISHED_ABORTED
+    assert request.request_id in scheduler._aborted_kv_loads
+    assert request.request_id not in scheduler.failed_recving_kv_req_ids
+    assert request.request_id not in scheduler.finished_recving_kv_req_ids
+    pending = scheduler._pending_recompute_outputs[request.client_index]
+    assert [output.stop_reason for output in pending] == ["recomputed"]
+    # The info was consumed immediately; it must not be flushed again later.
+    assert scheduler._recomputed_reqs == []
+
+    # Ordering invariant: core drains finished_recving after the failure
+    # handler. The request is already finished, so this frees its blocks in the
+    # same step instead of failing it or leaking them.
+    scheduler._update_from_kv_xfer_finished(
+        KVConnectorOutput(finished_recving={request.request_id})
+    )
+    assert request.request_id not in scheduler.requests
+    assert request.request_id not in scheduler._aborted_kv_loads
+
+
+def test_failed_recving_without_finish_uses_core_failure_path():
+    scheduler = _make_schedule_test_scheduler()
+    scheduler.recompute_kv_load_failures = False
+    request = create_request(request_id=8, do_remote_prefill=True)
+    scheduler.requests[request.request_id] = request
+    request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    scheduler._current_finished_recving = set()
+    scheduler._pending_recompute_outputs = {}
+    scheduler._recomputed_reqs = []
+
+    affected = scheduler._handle_failed_recving({request.request_id})
+
+    # An unpaired failure must keep the old FINISHED_ERROR path: bouncing it
+    # would delay_free_blocks forever because no completion is coming.
+    assert affected == {request.request_id}
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert not request.is_finished()
+    assert scheduler._pending_recompute_outputs == {}
+
+
+def test_failed_recving_output_is_prepended_once():
+    scheduler = RecomputeScheduler.__new__(RecomputeScheduler)
+    scheduler._pending_recompute_outputs = {
+        0: [
+            EngineCoreOutput(
+                request_id="bounced",
+                new_token_ids=[],
+                finish_reason=FinishReason.STOP,
+                stop_reason="recomputed",
+            )
+        ]
+    }
+    scheduler._recomputed_reqs = []
+    scheduler_output = SimpleNamespace(recomputed_reqs=None)
+
+    def _upstream_update(*args, **kwargs):
+        return {
+            0: EngineCoreOutputs(
+                outputs=[EngineCoreOutput(request_id="regular-request", new_token_ids=[1])]
+            )
+        }
+
+    with patch.object(Scheduler, "update_from_output", side_effect=_upstream_update):
+        outputs = scheduler.update_from_output(scheduler_output, MagicMock())
+
+    assert [output.request_id for output in outputs[0].outputs] == [
+        "bounced",
+        "regular-request",
+    ]
+    assert outputs[0].outputs[0].stop_reason == "recomputed"
+    assert scheduler._pending_recompute_outputs == {}
 
 
 def test_recompute_scheduler_variants_keep_offload_preemption():
