@@ -860,12 +860,21 @@ def _select_seq_lens(
             # The whitelisted paths keep the CPU per-request bound above and
             # skip the NPU->CPU sync at ``seq_lens.tolist()``.
             #
-            # The Qwen4 DFlash2 mirror is optimistic: it counts the scheduled
-            # draft tokens before rejection sampling. FIA may therefore read a
-            # KV slot for a token the target later rejects and never writes.
-            # This is safe because the existing non-causal padding fix masks
-            # the padded query tail and never-written slots stay harmless; the
-            # bound also never understates the real length.
+            # Do not add the Qwen4 target to this whitelist. Its CPU mirror
+            # counts the scheduled draft tokens before rejection sampling, so
+            # it is ``num_rejected`` (previous step) ahead of the real KV
+            # length. The target hands that value to FIA as
+            # ``actual_seq_lengths_kv``; with the right-aligned causal mask
+            # each query row then sees its own not-yet-valid draft rows and the
+            # verifier scores logits produced from corrupted context, which
+            # surfaces as repeated or dropped output tokens.
+            #
+            # The device tensor is not a drop-in replacement on this stack:
+            # FIA (``npu_fused_infer_attention_score[_v2]``) declares
+            # ``actual_seq_lengths_kv`` as ``SymInt[]``, so a device tensor is
+            # converted on the host inside the call, and an UpdatableGraph
+            # replay re-resolves the parameters every step. Both forms need the
+            # host list per step; only a host-side mirror avoids the sync.
             use_cpu_bounds = is_qwen_dflash2 or (speculative_config.use_dspark() and _is_glm_model(model_config))
             if not use_cpu_bounds:
                 seq_lens = common_attn_metadata.seq_lens

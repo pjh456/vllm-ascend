@@ -5,9 +5,34 @@
 This is an initialization-time capability, not per-batch queue admission.
 The runner skips both the exact-count D2H producer and its synchronized
 consumer; rejection-corrected positions and execution lengths stay on device.
+
+The optimistic value is the scheduler's CPU mirror of ``num_computed_tokens``,
+which is an upper bound: it counts the scheduled draft tokens before rejection
+sampling. Only consumers that tolerate an over-count may use it. The Qwen4
+target does not: it passes the CPU per-request lengths to FIA as
+``actual_seq_lengths_kv``, and with the right-aligned causal mask an over-count
+of ``num_rejected`` makes every query row attend to its own not-yet-valid draft
+rows. Device lengths are not a drop-in replacement either --
+``npu_fused_infer_attention_score`` and its ``_v2`` variant declare
+``actual_seq_lengths_kv`` as ``SymInt[]``, so a device tensor is copied back to
+the host inside the call and the UpdatableGraph replay re-resolves it every
+step. The exact D2H snapshot therefore stays enabled for Qwen4 DFlash2.
 """
 
 from typing import Any
+
+
+def _speculator_may_use_optimistic_lengths(speculator: Any) -> bool:
+    """Return True only for the draft consumer validated against CPU bounds.
+
+    Qwen4 DFlash2 must stay on the exact path: its target's FIA consumes the
+    same CPU mirror as an exact KV length. Keeping the decision in one helper
+    stops a future fast-path patch from silently re-enabling the optimistic
+    mirror for a speculator whose target cannot tolerate the over-count.
+    """
+    from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
+
+    return type(speculator) is AscendMTPSpeculator
 
 
 def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
@@ -45,15 +70,11 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
             AscendQSAImpl,
             AscendQSAMetadataBuilder,
         )
-        from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
-        from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
 
         state = runner.model_state
-        is_mtp = type(runner.speculator) is AscendMTPSpeculator
-        is_dflash2 = type(runner.speculator) is AscendDFlash2Speculator
         if (
             type(state) is not AscendQwen4ExpModelState
-            or not is_mtp
+            or not _speculator_may_use_optimistic_lengths(runner.speculator)
             or runner.model_config.architecture
             not in (
                 "Qwen4ExpForCausalLM",
@@ -116,13 +137,6 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
         )
         if not target_supported or not draft_pairs:
             return False
-        if is_dflash2:
-            # DFlash2's dense draft uses the CPU per-request upper bound in
-            # _select_seq_lens; its target uses the same Qwen QSA/GDN path.
-            return all(
-                backend is AscendAttentionBackend and builder is AscendAttentionMetadataBuilder
-                for backend, builder in draft_pairs
-            )
         return (
             all(builder in allowed_builders.get(backend, ()) for backend, builder in draft_pairs)
             and any(backend is AscendQSABackend for backend, _ in draft_pairs)
