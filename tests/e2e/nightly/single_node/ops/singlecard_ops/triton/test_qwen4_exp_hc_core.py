@@ -248,3 +248,26 @@ def test_qwen4_exp_hc_fullgraph_captures_all_custom_ops() -> None:
     captured = {target for target in captured_targets if "qwen4_exp_ascend" in target}
     if not expected_targets.issubset(captured):
         raise AssertionError(f"fullgraph is missing custom ops: {expected_targets - captured}")
+
+
+@pytest.mark.parametrize("block_rows", (0, 3, 8))
+@torch.inference_mode()
+def test_qwen4_exp_hc_combine_norm_keeps_padded_graph_rows(block_rows: int) -> None:
+    torch.manual_seed(20261010 + block_rows)
+    rows = 8
+    residual = make_input(rows, HYPER_HIDDEN_SIZE)
+    block_output = make_input(block_rows, HIDDEN_SIZE)
+    injection = make_input(rows, HC_COUNT)
+    weight = torch.randn(HIDDEN_SIZE, device="npu", dtype=DTYPE) * 0.1
+    padded_block = torch.nn.functional.pad(block_output, (0, 0, 0, rows - block_rows))
+    expected_combined = reference_combine(residual, padded_block, injection, HC_COUNT)
+    expected_normalized = reference_grouped_norm(expected_combined, weight, EPS, HC_COUNT)
+
+    actual_combined, actual_normalized = hc_combine_norm(residual, block_output, injection, weight, EPS, HC_COUNT)
+    assert_close(f"padded_combine/block_rows={block_rows}", actual_combined, expected_combined)
+    assert_close(f"padded_norm/block_rows={block_rows}", actual_normalized, expected_normalized)
+    assert_close(
+        f"padded_hc_combine/block_rows={block_rows}",
+        hc_combine(residual, block_output, injection, HC_COUNT),
+        expected_combined,
+    )

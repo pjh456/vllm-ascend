@@ -207,3 +207,45 @@ def test_hc_combine_norm_passes_wide_offset_flag(monkeypatch: pytest.MonkeyPatch
     _, _, kwargs = kernel.launches[0]
     assert kwargs["STREAMS_PER_PROGRAM"] == 4
     assert kwargs["WIDE_OFFSETS"] is True
+
+
+@pytest.mark.parametrize(
+    ("op_name", "kernel_name"), (("_hc_combine", "_hc_combine_kernel"), ("_hc_combine_norm", "_hc_combine_norm_kernel"))
+)
+@pytest.mark.parametrize("block_rows", (0, 3, 8))
+def test_combine_pads_residual_rows_without_a_block_update(
+    op_name: str,
+    kernel_name: str,
+    block_rows: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kernel = _KernelRecorder()
+    monkeypatch.setattr(hc, kernel_name, kernel)
+    rows = 8
+    residual = torch.ones((rows, 40), dtype=torch.bfloat16)
+    block_output = torch.ones((block_rows, 10), dtype=torch.bfloat16)
+    injection = torch.zeros((rows, 4), dtype=torch.bfloat16)
+    norm_weight = torch.ones(10, dtype=torch.bfloat16)
+
+    if op_name == "_hc_combine":
+        hc._hc_combine(residual, block_output, injection, 4)
+    else:
+        hc._hc_combine_norm(residual, block_output, injection, norm_weight, 1e-6, 4)
+
+    _, args, _ = kernel.launches[0]
+    padded = args[1]
+    assert padded.shape == (rows, 10)
+    assert padded.stride(1) == 1
+    if block_rows == rows:
+        assert padded is block_output
+    else:
+        torch.testing.assert_close(padded[:block_rows], block_output)
+        assert torch.count_nonzero(padded[block_rows:]) == 0
+
+
+def test_combine_inputs_reject_block_rows_past_the_residual_and_strided_blocks() -> None:
+    residual = torch.empty((4, 40), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="block_rows <= 4"):
+        hc._validate_combine_inputs(residual, torch.empty((5, 10)), None, 4)
+    with pytest.raises(ValueError, match="unit inner strides"):
+        hc._validate_combine_inputs(residual, torch.empty((10, 4)).t(), None, 4)

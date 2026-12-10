@@ -382,7 +382,7 @@ def _validate_combine_inputs(
     block_output: torch.Tensor,
     injection_logits: torch.Tensor | None,
     hc_count: int,
-) -> tuple[int, int]:
+) -> tuple[int, int, int]:
     hc_count = int(hc_count)
     if residual.ndim != 2:
         raise ValueError("residual must be [rows, HC * hidden_size]")
@@ -391,8 +391,13 @@ def _validate_combine_inputs(
     if hc_count <= 0 or dim % hc_count:
         raise ValueError("residual must be [rows, HC * hidden_size]")
     group_dim = dim // hc_count
-    if block_output.shape != (rows, group_dim):
-        raise ValueError(f"block output must have shape {(rows, group_dim)}")
+    block_shape = tuple(block_output.shape)
+    block_rows = int(block_shape[0]) if len(block_shape) == 2 else -1
+    if len(block_shape) != 2 or block_shape[1] != group_dim or block_rows > rows:
+        raise ValueError(
+            "block output must be [block_rows, hidden_size] with "
+            f"block_rows <= {rows} and hidden_size == {group_dim}, got {block_shape}"
+        )
     if residual.stride(1) != 1 or block_output.stride(1) != 1:
         raise ValueError("HC combine requires unit inner strides")
     if injection_logits is not None:
@@ -400,7 +405,19 @@ def _validate_combine_inputs(
             raise ValueError(f"injection logits must have shape {(rows, hc_count)}")
         if injection_logits.stride(1) != 1:
             raise ValueError("HC injection logits require unit inner stride")
-    return rows, group_dim
+    return rows, group_dim, block_rows
+
+
+def _pad_combine_block_rows(block_output: torch.Tensor, rows: int) -> torch.Tensor:
+    """Pad a short block update for graph rows that carry no block.
+
+    Both fused kernels read one block row per residual row, so rows emitted only
+    by graph padding have to be zero-filled instead of read past the tensor.
+    """
+    missing = rows - int(block_output.shape[0])
+    if missing <= 0:
+        return block_output
+    return F.pad(block_output, (0, 0, 0, missing))
 
 
 def _hc_combine(
@@ -410,7 +427,8 @@ def _hc_combine(
     hc_count: int,
 ) -> torch.Tensor:
     hc_count = int(hc_count)
-    rows, group_dim = _validate_combine_inputs(residual, block_output, injection_logits, hc_count)
+    rows, group_dim, _ = _validate_combine_inputs(residual, block_output, injection_logits, hc_count)
+    block_output = _pad_combine_block_rows(block_output, rows)
     output = residual.new_empty(residual.shape)
     block_size = 512
     if rows:
@@ -698,7 +716,10 @@ def _hc_combine_norm(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     hc_count = int(hc_count)
     eps = float(eps)
-    rows, group_dim = _validate_combine_inputs(residual, block_output, injection_logits, hc_count)
+    rows, group_dim, _ = _validate_combine_inputs(residual, block_output, injection_logits, hc_count)
+    # Padded graph rows have no block update; the kernel reads a full block row
+    # per residual row.
+    block_output = _pad_combine_block_rows(block_output, rows)
     if not norm_weight.is_contiguous():
         raise ValueError("HC norm weight must be contiguous")
     residual_dim = int(residual.shape[1])
