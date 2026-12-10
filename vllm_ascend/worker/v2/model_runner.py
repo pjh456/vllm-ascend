@@ -166,6 +166,23 @@ if TYPE_CHECKING:
     from vllm.v1.worker.utils import AttentionGroup
 
 
+def _write_seq_lens_cpu(
+    seq_lens_np: np.ndarray,
+    num_computed_tokens_cpu: np.ndarray,
+    idx_mapping_np: np.ndarray,
+    num_scheduled_tokens_np: np.ndarray,
+) -> None:
+    """Refresh the exact seq-lens mirror with one gather + add + slice write.
+
+    ``idx_mapping_np`` is batch order (row -> request-state index). Only the
+    real rows are written, so graph-padding tails stay untouched. This is the
+    vectorised equivalent of the previous per-request loop; keeping the
+    prebuilt arrays as arguments leaves the hot path free of dict lookups.
+    """
+    num_reqs = len(idx_mapping_np)
+    seq_lens_np[:num_reqs] = num_computed_tokens_cpu[idx_mapping_np] + num_scheduled_tokens_np
+
+
 class NPUModelRunner(GPUModelRunner):
     """Model runner for Ascend NPUs."""
 
@@ -1032,7 +1049,12 @@ class NPUModelRunner(GPUModelRunner):
 
         req_ids = batch_req_state.req_ids
 
-        self._update_seq_lens_cpu(scheduler_output, req_ids)
+        self._update_seq_lens_cpu(
+            scheduler_output,
+            req_ids,
+            batch_req_state.idx_mapping_np,
+            batch_req_state.num_scheduled_tokens,
+        )
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
@@ -1635,6 +1657,8 @@ class NPUModelRunner(GPUModelRunner):
         self,
         scheduler_output: SchedulerOutput,
         req_ids: list[str],
+        idx_mapping_np: np.ndarray | None = None,
+        num_scheduled_tokens_np: np.ndarray | None = None,
     ):
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
 
@@ -1649,10 +1673,26 @@ class NPUModelRunner(GPUModelRunner):
 
         # Without a CPU consumer, retain the upstream optimistic upper bound.
         # prepare_pos_seq_lens still reads exact rejection-corrected NPU state.
-        for i, req_id in enumerate(req_ids):  # type: ignore
-            req_index = self.req_states.req_id_to_index[req_id]
-            num_computed_tokens = self.req_states.num_computed_tokens_cpu[req_index]
-            self.input_buffers.seq_lens_cpu[i] = num_computed_tokens + num_scheduled_tokens[req_id]
+        # The runner supplies batch order; standalone callers keep the old
+        # request-id lookup as a correct fallback.
+        num_reqs = len(req_ids)
+        if idx_mapping_np is None or num_scheduled_tokens_np is None:
+            idx_mapping_np = np.fromiter(
+                (self.req_states.req_id_to_index[req_id] for req_id in req_ids),
+                dtype=np.int64,
+                count=num_reqs,
+            )
+            num_scheduled_tokens_np = np.fromiter(
+                (num_scheduled_tokens[req_id] for req_id in req_ids),
+                dtype=np.int32,
+                count=num_reqs,
+            )
+        _write_seq_lens_cpu(
+            self.input_buffers.seq_lens_np,
+            self.req_states.num_computed_tokens_cpu.numpy(),
+            idx_mapping_np,
+            num_scheduled_tokens_np,
+        )
 
     def _pad_query_start_loc_for_fia(
         self,
