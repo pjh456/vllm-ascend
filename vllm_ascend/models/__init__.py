@@ -22,6 +22,13 @@ def register_model():
         "Qwen4ExpMTP",
         "vllm_ascend.models.qwen4_exp:AscendQwen4ExpMTP",
     )
+    # Checkpoints that name the architecture Qwen4MoeForCausalLM share the
+    # Qwen4Exp GDN+QSA implementation; upstream already registers the
+    # Qwen4MoeForConditionalGeneration alias above.
+    ModelRegistry.register_model(
+        "Qwen4MoeForCausalLM",
+        "vllm_ascend.models.qwen4_exp:AscendQwen4ExpForCausalLM",
+    )
     ModelRegistry.register_model(
         "Gemma4ForConditionalGeneration",
         "vllm_ascend.models.gemma4_mm:AscendGemma4ForConditionalGeneration",
