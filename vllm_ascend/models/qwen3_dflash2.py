@@ -38,10 +38,6 @@ from vllm_ascend.models.quarot_utils import align_draft_weights, resolve_rotatio
 from vllm_ascend.ops.kimi_mla import kimi_mla_draft_window
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.spec_decode import dflash2_score_edges  # noqa: F401
-from vllm_ascend.ops.triton.spec_decode.dflash2_grouped_conv import (
-    dflash2_grouped_conv_tiled,
-    dflash2_grouped_conv_tiled_supported,
-)
 from vllm_ascend.ops.vocab_parallel_embedding import (
     VocabParallelMode,
     gather_lm_head_hidden_states,
@@ -63,11 +59,6 @@ def _grouped_conv(
     taps: int,
 ) -> torch.Tensor:
     if hidden_states.device.type == "npu":
-        # Tiled kernel: load each input row once per ROWS-row tile instead of
-        # once per tap.  Shape/dtype/stride mismatches and
-        # VLLM_ASCEND_DFLASH2_CONV_TILED=0 keep the reference NPU kernel.
-        if dflash2_grouped_conv_tiled_supported(hidden_states, delta, base, block_size, group_size):
-            return dflash2_grouped_conv_tiled(hidden_states, delta, base, block_size, group_size)
         return dflash2_grouped_conv(hidden_states, delta, base, block_size, group_size)
     blocks = hidden_states.unflatten(-1, (num_groups, group_size))
     coefficients = base.view(1, taps, num_groups, group_size) + delta.unsqueeze(-1)

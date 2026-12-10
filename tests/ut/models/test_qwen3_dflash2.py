@@ -19,7 +19,6 @@ from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm_ascend.models import qwen3_dflash2 as dflash2
 from vllm_ascend.models.kimi_k3 import kimi_k3
 from vllm_ascend.ops import mla
-from vllm_ascend.ops.triton.spec_decode import dflash2_grouped_conv as tiled_conv
 
 
 def test_grouped_conv_keeps_nonfinite_taps_inside_each_request():
@@ -28,81 +27,6 @@ def test_grouped_conv_keeps_nonfinite_taps_inside_each_request():
         hidden_states, torch.zeros(4, 2, 1), torch.ones(2, 2), block_size=2, num_groups=1, group_size=2, taps=2
     )
     torch.testing.assert_close(output[2:], torch.tensor([[2.0, 3.0], [7.0, 10.0]]))
-
-
-def _reference_grouped_conv(x, delta, base, block_size, group_size):
-    """Naive per-row implementation of the grouped-conv contract."""
-    rows, channels = x.shape
-    taps = base.shape[0]
-    group = torch.arange(channels) // group_size
-    out = torch.empty_like(x)
-    for row in range(rows):
-        position = row % block_size
-        acc = torch.zeros(channels, dtype=torch.float32)
-        for tap in range(taps):
-            if position >= tap:
-                coefficient = base[tap].float() + delta[row, tap][group].float()
-                acc = acc + coefficient * x[row - tap].float()
-        out[row] = acc
-    return out
-
-
-def _tiled_grouped_conv_torch(x, delta, base, block_size, group_size, rows_per_tile):
-    """Torch simulation of the tiled kernel's load-once + shift + mask logic."""
-    rows, channels = x.shape
-    taps = base.shape[0]
-    ext = tiled_conv._tiled_window(rows_per_tile, taps)
-    group = torch.arange(channels) // group_size
-    out = torch.empty_like(x)
-    for row_start in range(0, rows, rows_per_tile):
-        local = torch.arange(rows_per_tile)
-        tile_rows = row_start + local
-        position = tile_rows % block_size
-        safe_rows = tile_rows.clamp(0, rows - 1)
-        ext_rows = torch.arange(ext)
-        global_rows = row_start - (taps - 1) + ext_rows
-        loaded = (ext_rows < rows_per_tile + taps - 1) & (global_rows >= 0) & (global_rows < rows)
-        window = torch.where(loaded[:, None], x[global_rows.clamp(0, rows - 1)].float(), 0.0)
-        flat = window.flatten()
-        acc = torch.zeros(rows_per_tile, channels, dtype=torch.float32)
-        for tap in range(taps):
-            # Output row i, tap t reads window row i + (taps - 1) - t.
-            index = (local + (taps - 1) - tap)[:, None] * channels + torch.arange(channels)[None, :]
-            shifted = flat[index]
-            coefficient = base[tap].float()[None, :] + delta[safe_rows, tap][:, group]
-            valid = position >= tap
-            acc = acc + torch.where(valid[:, None], coefficient * shifted, 0.0)
-        for i in range(rows_per_tile):
-            if tile_rows[i] < rows:
-                out[tile_rows[i]] = acc[i]
-    return out
-
-
-@pytest.mark.parametrize(
-    ("num_rows", "num_channels", "taps", "group_size", "block_size", "rows_per_tile"),
-    [
-        (10, 8, 3, 2, 4, 4),
-        (8, 4, 4, 2, 4, 2),
-        (7, 6, 2, 3, 3, 8),
-        (5, 16, 4, 4, 4, 4),
-        (16, 32, 4, 8, 8, 8),
-        (33, 10, 4, 1, 16, 8),
-        (128, 2048, 4, 8, 8, 4),
-    ],
-)
-def test_tiled_grouped_conv_torch_matches_reference(
-    num_rows, num_channels, taps, group_size, block_size, rows_per_tile
-):
-    generator = torch.Generator().manual_seed(num_rows * 131 + num_channels)
-    x = torch.randn(num_rows, num_channels, generator=generator, dtype=torch.bfloat16)
-    delta = torch.randn(num_rows, taps, num_channels // group_size, generator=generator, dtype=torch.bfloat16)
-    base = torch.randn(taps, num_channels, generator=generator, dtype=torch.bfloat16)
-    if num_rows > 5:
-        x[3, 0] = float("nan")
-        x[5, 1] = float("inf")
-    expected = _reference_grouped_conv(x, delta, base, block_size, group_size)
-    actual = _tiled_grouped_conv_torch(x, delta, base, block_size, group_size, rows_per_tile)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
 
 
 @pytest.fixture
