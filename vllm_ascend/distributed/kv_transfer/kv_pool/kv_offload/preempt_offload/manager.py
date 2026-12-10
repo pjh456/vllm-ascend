@@ -318,9 +318,7 @@ class PreemptOffloadScheduler:
         for g, group_cpu_ids in enumerate(state.cpu_block_ids):
             group_layout = get_group_layout(groups[g])
             if self._group_is_mamba[g]:
-                accept_token_idx = self.num_spec_tokens - (
-                    state.num_computed_tokens - request.num_tokens + 1
-                )
+                accept_token_idx = self.num_spec_tokens - (state.num_computed_tokens - request.num_tokens + 1)
                 if not (0 <= accept_token_idx < len(group_cpu_ids)) or group_cpu_ids[accept_token_idx] <= 0:
                     return False
                 mapped_blocks += 1
@@ -715,10 +713,7 @@ class PreemptOffloadScheduler:
             if state.store_event is None and state.store_transfer_meta.gpu_block_ids:
                 continue
             hashes = [
-                self.cpu_block_pool.blocks[cid].block_hash
-                for group in state.cpu_block_ids
-                for cid in group
-                if cid > 0
+                self.cpu_block_pool.blocks[cid].block_hash for group in state.cpu_block_ids for cid in group if cid > 0
             ]
             if all(
                 block_hash is None

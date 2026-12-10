@@ -308,11 +308,7 @@ def test_recomputed_output_is_emitted_once():
     scheduler_output = SimpleNamespace(recomputed_reqs=scheduler._recomputed_reqs)
 
     def _upstream_update(*args, **kwargs):
-        return {
-            0: EngineCoreOutputs(
-                outputs=[EngineCoreOutput(request_id="regular-request", new_token_ids=[1])]
-            )
-        }
+        return {0: EngineCoreOutputs(outputs=[EngineCoreOutput(request_id="regular-request", new_token_ids=[1])])}
 
     with patch.object(Scheduler, "update_from_output", side_effect=_upstream_update):
         first = scheduler.update_from_output(scheduler_output, MagicMock())
@@ -356,9 +352,7 @@ def test_failed_recving_bounces_to_p_and_late_finish_frees():
     # Ordering invariant: core drains finished_recving after the failure
     # handler. The request is already finished, so this frees its blocks in the
     # same step instead of failing it or leaking them.
-    scheduler._update_from_kv_xfer_finished(
-        KVConnectorOutput(finished_recving={request.request_id})
-    )
+    scheduler._update_from_kv_xfer_finished(KVConnectorOutput(finished_recving={request.request_id}))
     assert request.request_id not in scheduler.requests
     assert request.request_id not in scheduler._aborted_kv_loads
 
@@ -399,11 +393,7 @@ def test_failed_recving_output_is_prepended_once():
     scheduler_output = SimpleNamespace(recomputed_reqs=None)
 
     def _upstream_update(*args, **kwargs):
-        return {
-            0: EngineCoreOutputs(
-                outputs=[EngineCoreOutput(request_id="regular-request", new_token_ids=[1])]
-            )
-        }
+        return {0: EngineCoreOutputs(outputs=[EngineCoreOutput(request_id="regular-request", new_token_ids=[1])])}
 
     with patch.object(Scheduler, "update_from_output", side_effect=_upstream_update):
         outputs = scheduler.update_from_output(scheduler_output, MagicMock())

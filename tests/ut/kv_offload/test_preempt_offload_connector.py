@@ -181,9 +181,7 @@ def test_preempt_offload_connector_scheduler_get_num_new_matched_tokens_states()
     scheduler._group_is_mamba = [False]
     scheduler._group_has_mamba_conv = [False]
     scheduler.cpu_kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[
-            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16, dcp_sharded=False))
-        ]
+        kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16, dcp_sharded=False))]
     )
     scheduler._preempted_req_states = {}
     scheduler._cleanup_preempt_cache_request = MagicMock()
@@ -1400,9 +1398,7 @@ def _make_plain_offload_scheduler(*, enable_caching: bool = True) -> PreemptOffl
     scheduler._group_is_mamba = [False]
     scheduler._group_has_mamba_conv = [False]
     scheduler.cpu_kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[
-            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16, dcp_sharded=False))
-        ]
+        kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16, dcp_sharded=False))]
     )
     scheduler._pending_hash_blocks = {}
     scheduler._preempted_req_states = {}
@@ -1537,9 +1533,7 @@ def test_preempt_offload_drops_unmappable_state_instead_of_raising():
 
     # A ready state whose CPU ids cannot cover the load would make
     # update_state_after_alloc raise inside schedule(); drop it up front.
-    assert scheduler.get_num_new_matched_tokens(
-        SimpleNamespace(request_id="req", num_tokens=10), 0
-    ) == (0, False)
+    assert scheduler.get_num_new_matched_tokens(SimpleNamespace(request_id="req", num_tokens=10), 0) == (0, False)
     scheduler._cleanup_preempt_cache_request.assert_called_once_with("req")
 
 
@@ -1556,7 +1550,5 @@ def test_preempt_offload_drops_state_with_group_count_mismatch():
         )
     }
 
-    assert scheduler.get_num_new_matched_tokens(
-        SimpleNamespace(request_id="req", num_tokens=10), 0
-    ) == (0, False)
+    assert scheduler.get_num_new_matched_tokens(SimpleNamespace(request_id="req", num_tokens=10), 0) == (0, False)
     scheduler._cleanup_preempt_cache_request.assert_called_once_with("req")

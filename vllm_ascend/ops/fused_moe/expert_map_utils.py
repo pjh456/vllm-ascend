@@ -21,6 +21,8 @@ is decided once when the map is produced, never per decode step, so the hot
 path never reads the map back to the host.
 """
 
+import contextlib
+
 import torch
 
 # ``(version, first, last, contiguous)`` stored on the expert-map tensor.
@@ -60,21 +62,17 @@ def mark_expert_map_layout(
     linear expert placement with no redundant experts and an even split.
     """
     if expert_map.device.type == "cpu":
-        contiguous = _is_contiguous_local_block(
-            expert_map.tolist(), first_expert_idx, last_expert_idx
-        )
+        contiguous = _is_contiguous_local_block(expert_map.tolist(), first_expert_idx, last_expert_idx)
     else:
         contiguous = bool(trusted_linear)
-    try:
+    # Not every tensor backend exposes a writable __dict__. Falling back to
+    # the gather is always correct, just slower.
+    with contextlib.suppress(AttributeError):
         setattr(
             expert_map,
             _LAYOUT_CACHE_ATTR,
             (expert_map._version, first_expert_idx, last_expert_idx, contiguous),
         )
-    except AttributeError:
-        # Not every tensor backend exposes a writable __dict__. Falling back
-        # to the gather is always correct, just slower.
-        pass
 
 
 def has_expert_map_layout(expert_map: torch.Tensor) -> bool:
