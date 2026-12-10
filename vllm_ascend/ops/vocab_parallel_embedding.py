@@ -690,8 +690,10 @@ class AscendLogitsProcessor(LogitsProcessor):
                 repeated = logits.repeat(group.world_size, 1)
                 exchanged = torch.empty_like(repeated)
                 dist.all_to_all_single(exchanged, repeated, group=group.device_group)
-                logits = exchanged.view(group.world_size, rows, vocab_per_rank).permute(1, 0, 2).reshape(
-                    rows, group.world_size * vocab_per_rank
+                logits = (
+                    exchanged.view(group.world_size, rows, vocab_per_rank)
+                    .permute(1, 0, 2)
+                    .reshape(rows, group.world_size * vocab_per_rank)
                 )
             else:
                 logits = self._gather_logits(logits)
