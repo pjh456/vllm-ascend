@@ -10,10 +10,39 @@ consumer; rejection-corrected positions and execution lengths stay on device.
 from typing import Any
 
 
+def _dflash2_speculator_type() -> type | None:
+    """Return the DFlash2 speculator class, or None when it is unavailable."""
+    try:
+        from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import (
+            AscendDFlash2Speculator,
+        )
+    except Exception:
+        # Worker-side modules need the NPU stack; a host that cannot import
+        # them falls back to the conservative exact-length path below.
+        return None
+    return AscendDFlash2Speculator
+
+
+def _requires_exact_cpu_lengths(speculator: Any) -> bool:
+    """Return True when ``speculator`` must keep exact CPU sequence lengths.
+
+    A DFlash2 draft is never allowed on the optimistic path. The Qwen4 target's
+    attention metadata builder turns ``seq_lens_cpu`` into FIA
+    ``actual_seq_lengths_kv``, and an optimistic value (scheduled draft tokens
+    counted before rejection sampling) makes the target attend to positions
+    holding its own not-yet-valid draft tokens, which corrupts the very logits
+    the verifier compares against.
+    """
+    DFlash2Speculator = _dflash2_speculator_type()
+    return DFlash2Speculator is not None and type(speculator) is DFlash2Speculator
+
+
 def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
     """Return False for consumers that still require exact CPU lengths."""
     config = getattr(runner, "ascend_config", None)
     if config is None:
+        return False
+    if _requires_exact_cpu_lengths(getattr(runner, "speculator", None)):
         return False
     try:
         # The inventories and these worker-only dependencies exist only after
