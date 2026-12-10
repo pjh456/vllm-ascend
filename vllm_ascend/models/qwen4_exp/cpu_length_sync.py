@@ -53,7 +53,7 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
         is_dflash2 = type(runner.speculator) is AscendDFlash2Speculator
         if (
             type(state) is not AscendQwen4ExpModelState
-            or not (is_mtp or is_dflash2)
+            or not is_mtp
             or runner.model_config.architecture
             not in (
                 "Qwen4ExpForCausalLM",
