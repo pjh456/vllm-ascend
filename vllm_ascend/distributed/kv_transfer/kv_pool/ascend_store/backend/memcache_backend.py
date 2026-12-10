@@ -116,6 +116,7 @@ def _env_int(name: str, default: int) -> int:
     except (TypeError, ValueError):
         return default
 
+
 # memfabric (hybm) validates the host Ascend driver against its internal
 # minimum-version whitelist at store init time. The Innerversion field is read
 # from the driver version.info; a missing or empty file (e.g. a container that
@@ -426,11 +427,13 @@ class MemcacheBackend(Backend):
                     chunk_sizes = sizes[begin:end]
                     chunk_result = self._retry_transient_get(
                         chunk_keys,
-                        lambda indices: self.store.batch_get_into_layers(
-                            [chunk_keys[i] for i in indices],
-                            [chunk_addrs[i] for i in indices],
-                            [chunk_sizes[i] for i in indices],
-                            direction.value,
+                        lambda indices, chunk_keys=chunk_keys, chunk_addrs=chunk_addrs, chunk_sizes=chunk_sizes: (
+                            self.store.batch_get_into_layers(
+                                [chunk_keys[i] for i in indices],
+                                [chunk_addrs[i] for i in indices],
+                                [chunk_sizes[i] for i in indices],
+                                direction.value,
+                            )
                         ),
                     )
                     result.extend(require_aligned_batch_results("HiSparse Memcache GET", chunk_keys, chunk_result))
