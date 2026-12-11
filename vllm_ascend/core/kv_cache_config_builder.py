@@ -234,7 +234,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             elif is_step5_groups(legacy_groups):
                 config = get_step5_kv_cache_config_from_groups(vllm_config, legacy_groups, num_blocks)
             elif is_qwen4_exp_kv_cache_groups(legacy_groups):
-                config = get_qwen4_exp_kv_cache_config(vllm_config, legacy_groups, 0, num_blocks=num_blocks)
+                # Native Qwen4 draft groups carry manager_config; the legacy view drops it.
+                config = get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, 0, num_blocks=num_blocks)
             elif (pools := _get_native_replicated_draft_pools(kv_cache_groups)) is not None:
                 config = self._place_native_replicated_draft_pools(vllm_config, kv_cache_groups, pools, num_blocks)
             elif _has_deepseek_v4_layout(legacy_groups):
@@ -288,7 +289,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         kv_cache_groups = [legacy_group_view(group) for group in kv_cache_groups]
         if vllm_config.model_config.hf_config.model_type == "kimi_k31":
             return paired_sfa_pool_bytes(kv_cache_groups)
-        qwen_bytes = get_qwen4_exp_pool_bytes_per_block(kv_cache_groups)
+        qwen_bytes = get_qwen4_exp_pool_bytes_per_block(native_groups)
         if qwen_bytes is not None:
             return qwen_bytes
         pools = _get_replicated_draft_pools(kv_cache_groups) if vllm_version_is("0.34.0") else None
