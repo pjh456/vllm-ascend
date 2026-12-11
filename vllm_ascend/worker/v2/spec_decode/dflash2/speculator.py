@@ -129,9 +129,10 @@ class AscendDFlash2Speculator(DFlash2Speculator, AscendDFlashSpeculator):
 
     def set_attn(self, *args, **kwargs):
         super().set_attn(*args, **kwargs)
-        # Ascend builds replay metadata in DFlashAclGraphManager. Let upstream
-        # skip its duplicate eager build; the block tables are still refreshed.
-        self.supports_decode_metadata_update = True
+        # #23448: the FIA graph manager reuses the metadata built by
+        # _build_attn_metadata, so upstream must not skip that build. The old
+        # DFlashAclGraphManager built it itself, which is why this used to be True.
+        self.supports_decode_metadata_update = False
 
     def _update_draft_decode_metadata(self, attn_metadata, num_reqs):
         # Capture uses the same Ascend padding rule as replay instead of the
