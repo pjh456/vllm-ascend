@@ -1573,8 +1573,17 @@ def _validate_kv_load_failure_policy(vllm_config: VllmConfig) -> None:
     if kv_transfer_config is None:
         return
     if getattr(kv_transfer_config, "kv_load_failure_policy", "fail") == "recompute":
-        if getattr(vllm_config.model_config, "is_hybrid", False):
-            raise AssertionError("Hybrid models do not support recompute mode kv load failure policy now.")
+        producer_only = (
+            getattr(kv_transfer_config, "is_kv_producer", False)
+            and not getattr(kv_transfer_config, "is_kv_consumer", False)
+        )
+        # A pure prefill producer has no decode-side recurrent state to keep:
+        # resetting num_computed_tokens and re-prefilling the whole prompt is
+        # semantically safe. Consumers / kv_both stay on the strict path.
+        if getattr(vllm_config.model_config, "is_hybrid", False) and not producer_only:
+            raise AssertionError(
+                "Hybrid models only support recompute kv load failure policy on a pure prefill producer."
+            )
 
 
 def _validate_mooncake_connector_v1_role(vllm_config: VllmConfig) -> None:

@@ -912,7 +912,21 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         )
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
-        if connector_output.failed_recving and has_hisparse_cache_layout(self.kv_cache_config):
+        # Record failed external loads for HiSparse, and for every layout when
+        # the engine is allowed to recompute: the scheduler must not re-look-up
+        # the same poisoned prefix after a recompute, or each attempt pays the
+        # full retry budget and can still surface as a second failure.
+        recompute = (
+            getattr(
+                getattr(getattr(self, "vllm_config", None), "kv_transfer_config", None),
+                "kv_load_failure_policy",
+                "fail",
+            )
+            == "recompute"
+        )
+        if connector_output.failed_recving and (
+            recompute or has_hisparse_cache_layout(self.kv_cache_config)
+        ):
             for request_id in self._async_loading_req_ids & connector_output.failed_recving:
                 request_and_blocks = self._unfinished_requests.get(request_id)
                 if request_and_blocks is not None and not request_and_blocks[0].is_finished():

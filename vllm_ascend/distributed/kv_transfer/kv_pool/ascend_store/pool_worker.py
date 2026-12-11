@@ -224,6 +224,11 @@ class BaseKVPoolWorker(ABC):
         self._invalid_block_ids: set[int] = set()
         self._failed_requests: set[str] = set()
         self._invalid_block_ids_lock = threading.Lock()
+        # Exact store keys whose GET failed; shared with the recv thread.
+        # Lookup subtracts them so a metadata-visible but unloadable tail key
+        # cannot be promised repeatedly on a multi-group hybrid cache.
+        self._blocked_lookup_keys: set[str] = set()
+        self._blocked_lookup_keys_lock = threading.Lock()
         self._retired_store_req_ids: set[str] = set()
         self.save_decode_cache = extra_config.get("save_decode_cache", False)
         self.can_put = self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
@@ -1336,6 +1341,7 @@ class BaseKVPoolWorker(ABC):
         candidate_groups: Sequence[int] | None = None,
         *,
         readable_groups: frozenset[int] | None = None,
+        blocked_keys: set[str] | None = None,
     ) -> Iterator[int]:
         """Yield a candidate's index when all of its rank keys are usable.
 
@@ -1378,6 +1384,23 @@ class BaseKVPoolWorker(ABC):
                 if readable is not None:
                     for index, start, count in check_map:
                         present[index] = all(readable[start : start + count])
+
+        if blocked_keys is None:
+            lock = getattr(self, "_blocked_lookup_keys_lock", None)
+            if lock is None:
+                blocked = set(getattr(self, "_blocked_lookup_keys", ()))
+            else:
+                with lock:
+                    blocked = set(getattr(self, "_blocked_lookup_keys", ()))
+        else:
+            blocked = blocked_keys
+        if blocked:
+            for index, is_present in enumerate(present):
+                if not is_present:
+                    continue
+                start, end = bounds[index]
+                if any(key in blocked for key in keys[start:end]):
+                    present[index] = False
 
         for index, is_present in enumerate(present):
             if is_present:
@@ -1777,6 +1800,8 @@ class KVPoolWorker(BaseKVPoolWorker):
                 self.dcp_size,
                 invalid_block_ids=self._invalid_block_ids,
                 invalid_block_ids_lock=self._invalid_block_ids_lock,
+                blocked_lookup_keys=self._blocked_lookup_keys,
+                blocked_lookup_keys_lock=self._blocked_lookup_keys_lock,
                 worker=self if self.tp_mismatch else None,
                 record_operation=self._record_kv_connector_operation,
                 host_memory_group_ids=host_memory_group_ids,
