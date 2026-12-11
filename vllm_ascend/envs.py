@@ -90,6 +90,11 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Whether to log every AscendStore prefix-cache lookup at INFO. The
+    # scheduler re-runs the lookup on each pass while a request waits, so a
+    # full queue can emit thousands of identical lines. Default "0" (DEBUG);
+    # set "1" to keep the per-request detail at INFO.
+    "VLLM_ASCEND_LOG_KVPOOL_LOOKUP": lambda: _bool_env("VLLM_ASCEND_LOG_KVPOOL_LOOKUP", False),
 }
 
 # end-env-vars-definition

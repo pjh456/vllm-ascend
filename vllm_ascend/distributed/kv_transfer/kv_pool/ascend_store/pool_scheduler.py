@@ -16,6 +16,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
+from vllm_ascend import envs as ascend_envs
 from vllm_ascend.core.kv_cache_compat import (
     RSWASpec,
     SlidingWindowSpec,
@@ -335,7 +336,8 @@ class BaseKVPoolScheduler(ABC):
         else:
             need_to_allocate = num_external_hit_tokens - num_computed_tokens
 
-        logger.info(
+        log_lookup = logger.info if ascend_envs.VLLM_ASCEND_LOG_KVPOOL_LOOKUP else logger.debug
+        log_lookup(
             "Reqid: %s, Total tokens %d, kvpool hit tokens: %d, need to load: %d",
             request.request_id,
             request.num_tokens,
