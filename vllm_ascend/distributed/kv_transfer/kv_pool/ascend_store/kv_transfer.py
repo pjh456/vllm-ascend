@@ -1184,6 +1184,8 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
         ready_event: threading.Event | None = None,
         invalid_block_ids: set[int] | None = None,
         invalid_block_ids_lock: threading.Lock | None = None,
+        blocked_lookup_keys: set[str] | None = None,
+        blocked_lookup_keys_lock: threading.Lock | None = None,
         worker: Any = None,
         record_operation: Callable[[str, float, int], None] | None = None,
         host_memory_group_ids: frozenset[int] = frozenset(),
@@ -1201,6 +1203,12 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
         self.host_memory_group_ids = host_memory_group_ids
         self._invalid_block_ids = invalid_block_ids if invalid_block_ids is not None else set()
         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
+        # Key strings whose GET already returned a hard failure (e.g. -3007
+        # OBJECT_NOT_EXISTS). Metadata existence is not loadability, so lookup
+        # must stop advertising these keys even when block-id invalidation is
+        # unavailable for multi-group hybrid caches.
+        self._blocked_lookup_keys = blocked_lookup_keys if blocked_lookup_keys is not None else set()
+        self._blocked_lookup_keys_lock = blocked_lookup_keys_lock or threading.Lock()
         self.worker = worker
         self._record_operation_cb = record_operation
 
@@ -1361,6 +1369,17 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                 or getattr(self.m_store, "strict_get_results", False) is True
             ):
                 if ret is None or len(ret) != len(key_list) or any(r != 0 for r in ret):
+                    # A get that fails on hybrid/multi-group request never reaches
+                    # the single-group invalid-block path below. Remember the
+                    # exact key strings so lookup stops promising them.
+                    if ret is not None and len(ret) == len(key_list):
+                        failed_keys = [key_list[i] for i, code in enumerate(ret) if code != 0]
+                    else:
+                        failed_keys = list(key_list)
+                    with self._blocked_lookup_keys_lock:
+                        self._blocked_lookup_keys.update(failed_keys)
+                        if len(self._blocked_lookup_keys) > 65536:
+                            self._blocked_lookup_keys.clear()
                     self._finish_failed_receives([req_meta])
                     return
             elif ret is None or any(r != 0 for r in ret):
