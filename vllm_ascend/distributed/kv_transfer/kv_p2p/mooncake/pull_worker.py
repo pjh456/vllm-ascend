@@ -1418,7 +1418,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         for action in post_read_actions:
             action()
         transfer_elapsed_ms = (time.perf_counter() - transfer_start_time) * 1000
-        logger.info(
+        logger.debug(
             "KV cache transfer for requests %s took %.2f ms (%d ranges, %d bytes). "
             "local_ip %s local_device_id %s remote_session_id %s",
             request_ids,
