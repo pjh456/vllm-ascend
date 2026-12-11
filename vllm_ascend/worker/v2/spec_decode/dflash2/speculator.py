@@ -110,7 +110,7 @@ class AscendDFlash2Speculator(DFlash2Speculator, AscendDFlashSpeculator):
     """DFlash2 speculative drafter on Ascend NPUs.
 
     The common Ascend behavior is inherited from AscendDFlashSpeculator:
-    the NPU attention-metadata building (build_draft_attn_metadatas), the
+    the NPU draft attention-metadata building/reuse, the
     aclgraph manager wiring (init_cudagraph_manager), KV-cache/slot bookkeeping
     (set_attn), and the propose wrapper. Placing DFlash2Speculator first in
     the MRO makes its ``__init__`` (selector buffers) and its
