@@ -1204,6 +1204,24 @@ class NPUWorker(GPUWorker):
                 # scale the batch down too.
                 warmup_headroom = 16 << 30  # bytes; transient plus a margin
                 free_bytes = torch.npu.mem_get_info()[0]
+                # A/B experiment: the warmup batch must be identical on every rank.
+                # A rank-local free-memory reading makes TP ranks disagree on
+                # max_num_tokens (observed 147 vs 151 -> 29 vs 30 warmup requests),
+                # which hangs the TP collectives. Use the TP-wide minimum.
+                try:
+                    from vllm.distributed.parallel_state import get_tp_group
+
+                    tp_group = get_tp_group()
+                    if tp_group.world_size > 1:
+                        free_t = torch.tensor([free_bytes], dtype=torch.int64, device="npu")
+                        torch.distributed.all_reduce(
+                            free_t,
+                            op=torch.distributed.ReduceOp.MIN,
+                            group=tp_group.device_group,
+                        )
+                        free_bytes = int(free_t.item())
+                except Exception:  # pragma: no cover - experiment only
+                    pass
                 original_max_num_tokens = self.model_runner.max_num_tokens
                 if free_bytes < warmup_headroom:
                     scale = max(free_bytes, 0) / float(warmup_headroom)
