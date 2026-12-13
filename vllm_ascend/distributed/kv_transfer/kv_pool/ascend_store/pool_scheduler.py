@@ -864,7 +864,19 @@ class BaseKVPoolScheduler(ABC):
         assert state is not None, "Current block tables are required for AscendStore jobs"
         for req_meta in save_metas:
             block_ids = state.get_block_ids(req_meta.req_id)
-            assert block_ids is not None, f"Missing Core save block table: {req_meta.req_id}"
+            if block_ids is None:
+                # A request can be tracked for save while it is not part of
+                # this step's scheduled token set (e.g. an external-prefix
+                # cache hit that is still loading). Its Core block table is
+                # not available in this step. Skip the save instead of
+                # failing the whole engine; the request can still be served
+                # and a later step will save it if blocks become available.
+                logger.warning(
+                    "AscendStore: skipping save for %s: no Core block table in this step",
+                    req_meta.req_id,
+                )
+                req_meta.can_save = False
+                continue
             req_meta.block_ids_by_group = [list(group) for group in block_ids]
 
     def retain_blocks_for_save(self, req_meta: ReqMeta) -> None:
