@@ -10,6 +10,8 @@ from typing import Any
 
 import torch
 
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_RESIDUAL_TOKENS
+
 from .gbsa import resolve_qsa_kv_layout
 
 UNION_SIZE = 8
@@ -17,12 +19,18 @@ BLOCK_Y = 4
 GBSA_PAGE_SIZE = 128
 
 
-def _cann_union_inputs(compact_indices: torch.Tensor, prepared: Any) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Translate Qwen compact rows into the CANN UnionSparseGen input contract."""
+def _cann_union_inputs(
+    compact_indices: torch.Tensor,
+    prepared: Any,
+    *,
+    residual_tokens: int = GBSA_RESIDUAL_TOKENS,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Translate Qwen compact or raw group rows into the CANN UnionSparseGen input contract."""
     from cann_ops_nn import union_sparse_gen
 
-    # The last three columns are saved residual token positions, not block IDs.
-    blocks = compact_indices[:, :-3]
+    # Packed rows end with saved residual token positions, not block IDs; raw
+    # QLI group rows carry only complete-group columns.
+    blocks = compact_indices[:, :-residual_tokens] if residual_tokens else compact_indices
     indices = blocks.contiguous().unsqueeze(0)
     # CANN ignores negative IDs. Read the full prefix even when holes precede valid IDs.
     counts = prepared.sparse_counts
@@ -128,12 +136,13 @@ def qsa_union_gbsa_attention(
     *,
     request_index: int,
     prepared: Any,
+    residual_tokens: int = GBSA_RESIDUAL_TOKENS,
 ) -> torch.Tensor:
     # Lazy import isolates the optional vendor package from model discovery and
     # from stock decode/graph capture. Missing support must fail visibly.
     from vllm_ascend.ops import gbsa as union_ops
 
-    union_inputs = _cann_union_inputs(compact_indices, prepared)
+    union_inputs = _cann_union_inputs(compact_indices, prepared, residual_tokens=residual_tokens)
     cu_q = prepared.cu_q
     selected_lengths = prepared.seq_lens
     selected_table = prepared.block_table
@@ -166,13 +175,14 @@ def qsa_union_gbsa_attention_batch(
     query_starts: tuple[int, ...],
     request_indices: tuple[int, ...],
     prepared: Any,
+    residual_tokens: int = GBSA_RESIDUAL_TOKENS,
 ) -> torch.Tensor:
     """Run adjacent packed Prefill requests in one union GBSA launch."""
     from vllm_ascend.ops import gbsa as union_ops
 
     if not request_indices or len(request_indices) + 1 != len(query_starts):
         raise ValueError("Each packed query segment must have one request")
-    union_inputs = _cann_union_inputs(compact_indices, prepared)
+    union_inputs = _cann_union_inputs(compact_indices, prepared, residual_tokens=residual_tokens)
     cu_q = prepared.cu_q
     table = prepared.block_table
     lengths = prepared.seq_lens

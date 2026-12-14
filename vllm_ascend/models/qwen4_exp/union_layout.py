@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 
 import torch
 
-from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE, GBSA_RESIDUAL_TOKENS
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import (
     _ACTIVE_SUPERSET_LOGICAL_PAGE_LIMIT,
     compact_current_destinations,
@@ -102,6 +102,7 @@ def prepare_union_layout(
     superset_page_budget_ok: bool = False,
     packed_prefill: bool = False,
     single_seq_len_bound: int | None = None,
+    residual_tokens: int = GBSA_RESIDUAL_TOKENS,
 ) -> UnionPageLayout:
     """Share request-level page mappings within one attention group's step.
 
@@ -120,6 +121,7 @@ def prepare_union_layout(
         table,
         0,
         superset_page_budget_ok=superset_page_budget_ok,
+        residual_tokens=residual_tokens,
     ):
         step_signature = (num_pages, lengths.data_ptr(), lengths.stride(), slots.data_ptr(), slots.shape[0])
         cached = step_layouts.get(step_signature)
@@ -153,6 +155,7 @@ def prepare_union_layout(
             history_lengths=_history_lengths(table, lengths, plan) if packed_prefill else None,
             active_table_cols=active_table_cols,
             superset_page_budget_ok=superset_page_budget_ok,
+            residual_tokens=residual_tokens,
         )
 
     def remap(source: torch.Tensor) -> torch.Tensor:

@@ -22,7 +22,13 @@ def _load_source(filename, namespace):
 
 @pytest.fixture
 def implementation():
-    namespace = {"torch": torch, "dataclass": dataclass, "replace": replace, "__name__": __name__}
+    namespace = {
+        "torch": torch,
+        "dataclass": dataclass,
+        "replace": replace,
+        "__name__": __name__,
+        "GBSA_RESIDUAL_TOKENS": 3,
+    }
     _load_source("attention_dispatch.py", namespace)
     return namespace
 
@@ -41,14 +47,31 @@ def run_stub_batch(implementation, phases, query_lengths, kv_lengths):
         out.fill_(7)
         return out
 
-    def union(q, k, v, idx, table, requests, positions, lengths, out, *, request_index, prepared):
+    def union(q, k, v, idx, table, requests, positions, lengths, out, *, request_index, prepared, residual_tokens=3):
         assert torch.all(requests == request_index)
+        assert residual_tokens == 3
         calls.append(("union", q.flatten().tolist()))
         out.fill_(7)
         return out
 
-    def union_batch(q, k, v, idx, table, requests, positions, lengths, out, *, query_starts, request_indices, prepared):
+    def union_batch(
+        q,
+        k,
+        v,
+        idx,
+        table,
+        requests,
+        positions,
+        lengths,
+        out,
+        *,
+        query_starts,
+        request_indices,
+        prepared,
+        residual_tokens=3,
+    ):
         assert query_starts[0] == 0 and query_starts[-1] == q.shape[0]
+        assert residual_tokens == 3
         for start, end, request in zip(query_starts, query_starts[1:], request_indices):
             assert torch.all(requests[start:end] == request)
         calls.append(("union_batch", q.flatten().tolist()))
@@ -150,6 +173,84 @@ def test_mixed_batch_runs_prefill_first_then_contiguous_decode_spans(implementat
         ("gbsa", [4, 5, 6, 7, 8]),
         ("gbsa", [10]),
     ]
+
+
+def test_raw_union_groups_skip_residual_tail_only_for_pure_prefill(implementation):
+    calls = []
+
+    def union(q, k, v, idx, table, requests, positions, lengths, out, *, request_index, prepared, residual_tokens=3):
+        calls.append((idx, residual_tokens))
+        out.fill_(7)
+        return out
+
+    def gbsa(*args):
+        calls.append(("gbsa", args[3]))
+        return args[8]
+
+    implementation.update(
+        qsa_gbsa_attention=gbsa,
+        qsa_union_gbsa_attention=union,
+        qsa_union_gbsa_attention_batch=lambda *a, **k: pytest.fail("unexpected packed batch"),
+    )
+    plan = implementation["build_qsa_request_plan"](torch.tensor([0, 3]), 3, torch.tensor([True]))
+    plan = implementation["prepare_qsa_union_batches"](
+        plan, torch.tensor([12]), torch.zeros(1, 4, dtype=torch.int32), candidate_slots=4
+    )
+    raw = torch.arange(12, dtype=torch.int32).reshape(3, 4)
+    out = torch.zeros(3, 1, 1)
+    implementation["dispatch_qsa_attention"](
+        out,
+        out,
+        out,
+        raw,
+        torch.zeros(1, 4, dtype=torch.int32),
+        torch.zeros(3, dtype=torch.int32),
+        torch.arange(3),
+        torch.tensor([12]),
+        out,
+        plan,
+        residual_tokens=0,
+    )
+    assert len(calls) == 1
+    assert calls[0][0].data_ptr() == raw.data_ptr()
+    assert calls[0][0].shape == raw.shape
+    assert calls[0][1] == 0
+
+    with pytest.raises(ValueError, match="decode rows"):
+        mixed = implementation["build_qsa_request_plan"](torch.tensor([0, 3, 4]), 4, torch.tensor([True, False]))
+        mixed = implementation["prepare_qsa_union_batches"](
+            mixed,
+            torch.tensor([12, 12]),
+            torch.zeros(2, 4, dtype=torch.int32),
+            candidate_slots=4,
+        )
+        implementation["dispatch_qsa_attention"](
+            torch.zeros(4, 1, 1),
+            torch.zeros(4, 1, 1),
+            torch.zeros(4, 1, 1),
+            torch.zeros(4, 4, dtype=torch.int32),
+            torch.zeros(2, 4, dtype=torch.int32),
+            torch.zeros(4, dtype=torch.int32),
+            torch.arange(4),
+            torch.tensor([12, 12]),
+            torch.zeros(4, 1, 1),
+            mixed,
+            residual_tokens=0,
+        )
+    with pytest.raises(ValueError, match="packed residual-tail"):
+        implementation["dispatch_qsa_attention"](
+            out,
+            out,
+            out,
+            raw,
+            torch.zeros(1, 4, dtype=torch.int32),
+            torch.zeros(3, dtype=torch.int32),
+            torch.arange(3),
+            torch.tensor([12]),
+            out,
+            None,
+            residual_tokens=0,
+        )
 
 
 def test_decode_sentinel_bypasses_request_planner(implementation):

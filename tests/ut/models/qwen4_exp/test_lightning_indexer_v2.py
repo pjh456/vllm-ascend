@@ -188,6 +188,116 @@ def test_empty_query_preserves_output_without_launch(selector):
     module.prepare_qsa_lightning_v2_inputs.assert_not_called()
 
 
+def _int8_per_row_inputs(module, monkeypatch, rows):
+    groups = torch.arange(rows * 512, dtype=torch.int32).reshape(rows, 1, 512) % 1009
+    metadata_op = Mock(return_value=torch.zeros(1024, dtype=torch.int32))
+    indexer_op = Mock(return_value=(groups, torch.empty(0)))
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "quant_lightning_indexer_metadata", metadata_op, raising=False)
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "quant_lightning_indexer", indexer_op, raising=False)
+    monkeypatch.setattr(module, "request_batched_decode_width", lambda metadata, count: 0)
+    monkeypatch.setattr(module, "is_forward_context_available", lambda: False)
+    monkeypatch.setattr(
+        module,
+        "qsa_int8_c8_indexer_cache_views",
+        lambda cache: (cache[:, :, 0, :128], torch.ones(cache.shape[0], cache.shape[1], 1)),
+    )
+    monkeypatch.setattr(
+        module,
+        "prepare_qli_query",
+        lambda query: (
+            torch.zeros((query.shape[0], 4, 128), dtype=torch.int8),
+            torch.ones((query.shape[0], 4), dtype=torch.float16),
+            torch.ones((query.shape[0], 4), dtype=torch.float16),
+        ),
+    )
+    monkeypatch.setattr(
+        module,
+        "prepare_qli_metadata_inputs",
+        lambda table, mapping, positions, lengths, ratio: (
+            torch.arange(positions.shape[0] + 1, dtype=torch.int32),
+            torch.ones(positions.shape[0], dtype=torch.int32),
+            torch.zeros((positions.shape[0], table.shape[1]), dtype=torch.int32),
+        ),
+    )
+    inputs = _inputs()
+    inputs["query"] = inputs["query"][:rows]
+    inputs["compressed_key_cache"] = torch.zeros(4, 16, 1, 132, dtype=torch.int8)
+    inputs["attn_metadata"].logical_positions = inputs["attn_metadata"].logical_positions[:rows]
+    inputs["attn_metadata"].token_to_req = inputs["attn_metadata"].token_to_req[:rows]
+    inputs["out"] = torch.full((rows, 515), 99, dtype=torch.int32)
+    return inputs, groups
+
+
+@pytest.mark.parametrize("rows", [6, 4], ids=["full-batch", "trimmed-padded"])
+def test_int8_per_row_pack_output_false_returns_raw_groups_without_packing(selector, monkeypatch, rows):
+    module, _, packing, _ = selector
+    inputs, groups = _int8_per_row_inputs(module, monkeypatch, rows)
+
+    result = module.qsa_select_paged_tokens_lightning_v2(**inputs, pack_output=False)
+
+    assert result.shape == (rows, 512)
+    assert result.data_ptr() == groups.data_ptr()
+    torch.testing.assert_close(result, groups.squeeze(1))
+    # The shared top-k buffer is not filled or packed when Union reads groups directly.
+    assert torch.all(inputs["out"] == 99)
+    packing.pack_qsa_group_indices_npu.assert_not_called()
+
+
+def test_int8_per_row_default_keeps_packed_tail_columns(selector, monkeypatch):
+    module, _, packing, _ = selector
+    inputs, groups = _int8_per_row_inputs(module, monkeypatch, 6)
+    tail = torch.tensor([101, 102, 103], dtype=torch.int32)
+
+    def fake_pack(block_indices, positions, lengths, mapping, ratio, topk, out):
+        out[:, :512].copy_(block_indices)
+        out[:, 512:] = tail
+
+    packing.pack_qsa_group_indices_npu.side_effect = fake_pack
+
+    result = module.qsa_select_paged_tokens_lightning_v2(**inputs)
+
+    assert result is inputs["out"]
+    torch.testing.assert_close(result[:, :512], groups.squeeze(1))
+    assert torch.all(result[:, 512:] == tail)
+    packing.pack_qsa_group_indices_npu.assert_called_once()
+
+
+def test_request_batched_pack_output_false_skips_pack_and_buffer_fill(selector):
+    module, bindings, packing, _ = selector
+    inputs = _inputs()
+
+    result = module.qsa_select_paged_tokens_lightning_v2(**inputs, pack_output=False)
+
+    bindings.lightning_indexer_v2.assert_called_once()
+    assert result.shape == (6, 512)
+    assert torch.all(result == 0)
+    assert torch.all(inputs["out"] == 99)
+    packing.pack_qsa_group_indices_npu.assert_not_called()
+
+
+def test_pack_output_false_rejects_fused_main_store(selector):
+    module, bindings, packing, _ = selector
+    inputs = _inputs()
+
+    with pytest.raises(ValueError, match="fused main-KV store"):
+        module.qsa_select_paged_tokens_lightning_v2(**inputs, pack_output=False, main_key=torch.zeros(1))
+
+    bindings.lightning_indexer_v2.assert_not_called()
+    packing.pack_qsa_group_indices_npu.assert_not_called()
+
+
+def test_empty_pack_output_false_returns_raw_width_without_launch(selector):
+    module, bindings, packing, _ = selector
+    inputs = _inputs()
+    inputs["query"] = inputs["query"][:0]
+
+    result = module.qsa_select_paged_tokens_lightning_v2(**inputs, pack_output=False)
+
+    assert result.shape == (0, 512)
+    bindings.lightning_indexer_v2.assert_not_called()
+    packing.pack_qsa_group_indices_npu.assert_not_called()
+
+
 def test_further_trimmed_query_regenerates_prepared_schedule(selector):
     module, bindings, _, _ = selector
     inputs = _inputs()

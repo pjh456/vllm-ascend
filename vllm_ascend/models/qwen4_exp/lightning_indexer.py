@@ -101,6 +101,8 @@ def _select_paged_tokens_int8_per_row(
     token_topk: int,
     compress_ratio: int,
     out: torch.Tensor,
+    *,
+    pack_output: bool = True,
 ) -> torch.Tensor:
     """Fallback per-row TND INT8 QuantLightningIndexerV2 (`mask_mode=0`) when `NATIVE_INT8_SPARSE` is absent."""
     import cann_ops_transformer  # noqa: F401
@@ -177,6 +179,10 @@ def _select_paged_tokens_int8_per_row(
         return_value=0,
         **common,
     )
+    if not pack_output:
+        # Union prefill consumes complete group IDs directly; only standard GBSA
+        # needs the three saved residual-tail columns produced by packing.
+        return groups.squeeze(1)
     pack_qsa_group_indices_npu(
         groups.squeeze(1),
         positions,
@@ -294,6 +300,7 @@ def qsa_select_paged_tokens_lightning_v2(
     main_value_cache: torch.Tensor | None = None,
     main_slot_mapping: torch.Tensor | None = None,
     main_source_row_map: torch.Tensor | None = None,
+    pack_output: bool = True,
 ) -> torch.Tensor:
     """Select QSA groups with native request-batched LightningIndexerV2.
 
@@ -313,6 +320,10 @@ def qsa_select_paged_tokens_lightning_v2(
     A3 uses a compact INT32 output buffer. Other profiles preserve the
     established wide layout and clear unused columns before packing. Later MTP
     steps continue to reuse the buffer without invoking selection.
+
+    With ``pack_output=False`` the raw ``[rows, token_topk // compress_ratio]``
+    group IDs are returned and ``out`` is left untouched. Union prefill consumes
+    this tensor directly; callers must not combine it with fused main-KV stores.
     """
     # CANN checks even singleton-axis strides strictly. Cache views may have
     # an arbitrary stride on the size-one head axis; normalize metadata only,
@@ -321,16 +332,23 @@ def qsa_select_paged_tokens_lightning_v2(
         compressed_key_cache = canonicalize_singleton_dim_strides(compressed_key_cache)
     rows = query.shape[0]
     requests = attn_metadata.seq_lens.shape[0]
+    if not pack_output and main_key is not None:
+        raise ValueError("Skipping QSA group packing cannot also run the fused main-KV store")
     hotpath = use_qsa_hotpath()
     packed_width = token_topk // compress_ratio + compress_ratio - 1
     output_width = packed_width if hotpath else token_topk + compress_ratio - 1
-    if out is None:
-        out = torch.empty((rows, output_width), dtype=torch.int32, device=query.device)
-    elif out.ndim != 2 or out.shape[0] < rows or out.shape[1] != output_width:
+    if pack_output:
+        if out is None:
+            out = torch.empty((rows, output_width), dtype=torch.int32, device=query.device)
+        elif out.ndim != 2 or out.shape[0] < rows or out.shape[1] != output_width:
+            raise ValueError("QSA selection output does not match the hardware buffer layout")
+        if not hotpath:
+            out.fill_(-1)
+    elif out is not None and (out.ndim != 2 or out.shape[0] < rows or out.shape[1] != output_width):
         raise ValueError("QSA selection output does not match the hardware buffer layout")
-    if not hotpath:
-        out.fill_(-1)
     if not rows:
+        if not pack_output:
+            return torch.empty((0, token_topk // compress_ratio), dtype=torch.int32, device=query.device)
         return out
 
     int8_quantized = indexer_format is QSAIndexerFormat.INT8_DYNAMIC or (
@@ -340,7 +358,13 @@ def qsa_select_paged_tokens_lightning_v2(
     if int8_quantized and not decode_width:
         assert isinstance(compressed_key_cache, torch.Tensor)
         return _select_paged_tokens_int8_per_row(
-            query, compressed_key_cache, attn_metadata, token_topk, compress_ratio, out
+            query,
+            compressed_key_cache,
+            attn_metadata,
+            token_topk,
+            compress_ratio,
+            out,
+            pack_output=pack_output,
         )
 
     # Register CANN Torch operators lazily in the executing worker.
@@ -393,6 +417,8 @@ def qsa_select_paged_tokens_lightning_v2(
         return_value=0,
         **common,
     )
+    if not pack_output:
+        return groups.squeeze(1)
     pack_args = (
         groups.squeeze(1),
         attn_metadata.logical_positions[:rows],

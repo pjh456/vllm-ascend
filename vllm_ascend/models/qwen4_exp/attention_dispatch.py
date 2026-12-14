@@ -5,6 +5,8 @@ from dataclasses import dataclass, replace
 
 import torch
 
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_RESIDUAL_TOKENS
+
 from .gbsa import qsa_gbsa_attention
 from .gbsa_union import qsa_union_gbsa_attention, qsa_union_gbsa_attention_batch
 
@@ -191,11 +193,20 @@ def dispatch_qsa_attention(
     seq_lens: torch.Tensor,
     output: torch.Tensor,
     request_plan: QSARequestPlan | None,
+    *,
+    residual_tokens: int = GBSA_RESIDUAL_TOKENS,
 ) -> torch.Tensor:
+    """Dispatch planned Union prefill and standard GBSA decode spans.
+
+    ``residual_tokens=0`` indicates raw complete-group rows from a skipped pack;
+    standard packed rows retain the three saved residual-tail columns.
+    """
     # None is the decode-only metadata sentinel, including graph capture.
     # Device KV
     # lengths, positions and page tables may change between graph replays.
     if request_plan is None:
+        if residual_tokens != GBSA_RESIDUAL_TOKENS:
+            raise ValueError("Standard GBSA decode requires packed residual-tail columns")
         return qsa_gbsa_attention(
             query,
             key_cache,
@@ -207,7 +218,10 @@ def dispatch_qsa_attention(
             seq_lens,
             output,
         )
+    if residual_tokens != GBSA_RESIDUAL_TOKENS and request_plan.decode_spans:
+        raise ValueError("Mixed QSA batches require packed residual-tail columns for decode rows")
 
+    union_kwargs = {} if residual_tokens == GBSA_RESIDUAL_TOKENS else {"residual_tokens": residual_tokens}
     for batch_index, batch in enumerate(request_plan.union_batches):
         rows = slice(batch.query_start, batch.query_end)
         prepared = request_plan.prepared_union_batches[batch_index]
@@ -224,6 +238,7 @@ def dispatch_qsa_attention(
                 output[rows],
                 request_index=batch.request_indices[0],
                 prepared=prepared,
+                **union_kwargs,
             )
         else:
             qsa_union_gbsa_attention_batch(
@@ -239,6 +254,7 @@ def dispatch_qsa_attention(
                 query_starts=batch.query_starts,
                 request_indices=batch.request_indices,
                 prepared=prepared,
+                **union_kwargs,
             )
     for start, end in request_plan.decode_spans:
         rows = slice(start, end)
