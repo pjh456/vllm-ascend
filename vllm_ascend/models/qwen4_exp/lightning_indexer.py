@@ -11,7 +11,6 @@ from collections.abc import Callable
 from typing import Any, Protocol, cast
 
 import torch
-from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 
@@ -128,7 +127,10 @@ def _select_paged_tokens_int8_per_row(
     )
     context = get_forward_context() if is_forward_context_available() else None
     cache = None
-    if context is not None and context.cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE:
+    # set_forward_context() creates a fresh ForwardContext (and additional_kwargs)
+    # for each model forward, including PIECEWISE capture/replay, so this cache is
+    # scoped to one forward and never reused across steps.
+    if context is not None:
         cache = context.additional_kwargs.setdefault(_QLI_METADATA_CACHE_KEY, {})
     cached = cache.get(cache_key) if cache is not None else None
     if cached is not None:
