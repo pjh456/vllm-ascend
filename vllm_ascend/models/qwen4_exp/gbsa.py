@@ -255,8 +255,9 @@ def qsa_int8_c8_attention(
     *,
     key_scales: torch.Tensor,
     prefill_kv_length: int | None = None,
-    layer: Any = None,
-    attn_metadata: Any = None,
+    # Quoted so the import-free ABI test can exec this module without typing.
+    layer: "Any" = None,
+    attn_metadata: "Any" = None,
 ) -> torch.Tensor:
     """Resolve prepared/draft query boundaries and execute A2/A3 INT8 GBSA (`quant_mode=7`)."""
     if attn_metadata is not None and getattr(attn_metadata, "qsa_idle_eager", False):
