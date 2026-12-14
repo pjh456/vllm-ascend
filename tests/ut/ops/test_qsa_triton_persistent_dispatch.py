@@ -12,8 +12,7 @@ from typing import Any
 import pytest
 import torch
 
-from vllm_ascend.ops.triton.linearnorm import qsa_rmsnorm_mrope
-from vllm_ascend.ops.triton.qwen4_exp import qsa
+from vllm_ascend.ops.triton.qwen4_exp import qsa, qsa_rmsnorm_mrope
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -272,7 +271,7 @@ def test_compress_qsa_groups_persistent_grid_and_burst_flag(
     [
         (
             qsa_rmsnorm_mrope._qsa_rmsnorm_mrope_kernel,
-            "vllm_ascend/ops/triton/linearnorm/qsa_rmsnorm_mrope.py",
+            "vllm_ascend/ops/triton/qwen4_exp/qsa_rmsnorm_mrope.py",
             "_qsa_rmsnorm_mrope_kernel",
             {"num_tokens", "input_stride_token", "output_stride_token", "position_stride_axis", "cache_rows"},
             {"weight_stride"},
