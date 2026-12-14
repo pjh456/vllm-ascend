@@ -20,7 +20,10 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 
 # Scale in the upstream HC injection formula: 2 * sigmoid(logit / hc_count).
 _HC_INJECTION_SIGMOID_SCALE = tl.constexpr(2.0)
-_HC_COMBINE_FINAL_BLOCK_SIZE = 1024
+# Maximum 1D tile width for _hc_combine_final_kernel. Power-of-two tiles up to
+# 4096 keep each program in a single contiguous DMA burst for both H=2048 and
+# H=2560 while staying well within the 192 KiB Ascend UB budget.
+_HC_COMBINE_FINAL_MAX_BLOCK_SIZE = 4096
 _HC_COMBINE_BLOCK_SIZE = 512
 _HC_COMBINE_NORM_ROW_WISE_MIN_ROWS = 512
 
@@ -517,30 +520,69 @@ def _hc_combine_final_kernel(
     HC_COUNT: tl.constexpr,
     HAS_INJECTION: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    WIDE_OFFSETS: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
-    stream = tl.program_id(1)
-    tile = tl.program_id(2)
+    tile = tl.program_id(1)
+    if WIDE_OFFSETS:
+        row = row.to(tl.int64)
     inner_offsets = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = inner_offsets < GROUP_DIM
-    offsets = stream * GROUP_DIM + inner_offsets
-    residual = tl.load(
-        residual_ptr + row * stride_residual_row + offsets,
-        mask=mask,
-        other=0.0,
-    ).to(tl.float32)
     block_output = tl.load(
         block_output_ptr + row * stride_block_row + inner_offsets,
         mask=mask,
         other=0.0,
     ).to(tl.float32)
-    if HAS_INJECTION:
-        injection = tl.load(injection_ptr + row * stride_injection_row + stream).to(tl.float32)
-        block_output *= injection
-    tl.store(
-        output_ptr + row * stride_output_row + offsets,
-        residual + block_output,
-        mask=mask,
+    for stream in tl.static_range(HC_COUNT):
+        offsets = stream * GROUP_DIM + inner_offsets
+        residual = tl.load(
+            residual_ptr + row * stride_residual_row + offsets,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        if HAS_INJECTION:
+            injection = tl.load(injection_ptr + row * stride_injection_row + stream).to(tl.float32)
+            scaled_block = block_output * injection
+        else:
+            scaled_block = block_output
+        combined = (residual + scaled_block).to(output_ptr.dtype.element_ty)
+        tl.store(
+            output_ptr + row * stride_output_row + offsets,
+            combined,
+            mask=mask,
+        )
+
+
+def hc_combine_final_config(
+    dim: int,
+    hc_count: int,
+    has_injection: bool,
+    wide_offsets: bool,
+) -> dict[str, Any]:
+    """Constexpr configuration of the row-wise final HyperConnection combine."""
+    group_dim = dim // hc_count
+    block_size = min(triton.next_power_of_2(group_dim), _HC_COMBINE_FINAL_MAX_BLOCK_SIZE)
+    config = hc_combine_config(dim, hc_count, has_injection, block_size)
+    config["WIDE_OFFSETS"] = wide_offsets
+    return config
+
+
+def _hc_combine_final_needs_wide_offsets(
+    rows: int,
+    residual_dim: int,
+    group_dim: int,
+    hc_count: int,
+    stride_residual_row: int,
+    stride_block_row: int,
+    stride_injection_row: int,
+    stride_output_row: int,
+    has_injection: bool,
+) -> bool:
+    return (
+        _row_major_offset_exceeds_int32(rows, residual_dim, stride_residual_row)
+        or _row_major_offset_exceeds_int32(rows, group_dim, stride_block_row)
+        or _row_major_offset_exceeds_int32(rows, residual_dim, stride_output_row)
+        or (has_injection and _row_major_offset_exceeds_int32(rows, hc_count, stride_injection_row))
     )
 
 
@@ -555,17 +597,32 @@ def _hc_combine_final(
         raise ValueError("HC combine inputs must be on the same NPU device")
     rows, group_dim = _validate_combine_final_inputs(residual, block_output, injection, hc_count)
     output = residual.new_empty(residual.shape)
-    if rows:
-        _hc_combine_final_kernel[(rows, hc_count, triton.cdiv(group_dim, _HC_COMBINE_FINAL_BLOCK_SIZE))](
+    if rows and group_dim:
+        injection_ptr = residual if injection is None else injection
+        injection_stride = 0 if injection is None else injection.stride(0)
+        wide_offsets = _hc_combine_final_needs_wide_offsets(
+            rows,
+            int(residual.shape[1]),
+            group_dim,
+            hc_count,
+            residual.stride(0),
+            block_output.stride(0),
+            injection_stride,
+            output.stride(0),
+            injection is not None,
+        )
+        config = hc_combine_final_config(residual.shape[1], hc_count, injection is not None, wide_offsets)
+        block_size = config["BLOCK_SIZE"]
+        _hc_combine_final_kernel[(rows, triton.cdiv(group_dim, block_size))](
             residual,
             block_output,
-            residual if injection is None else injection,
+            injection_ptr,
             output,
             residual.stride(0),
             block_output.stride(0),
-            0 if injection is None else injection.stride(0),
+            injection_stride,
             output.stride(0),
-            **hc_combine_config(residual.shape[1], hc_count, injection is not None, _HC_COMBINE_FINAL_BLOCK_SIZE),
+            **config,
         )
     return output
 
