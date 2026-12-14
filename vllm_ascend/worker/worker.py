@@ -200,7 +200,7 @@ def allow_v2_model_runner_without_triton() -> Iterator[None]:
             gpu_worker.HAS_TRITON = has_triton
 
 
-def _min_free_bytes_across_ranks(free_bytes: int, device: str | torch.device = "npu") -> int:
+def _min_free_bytes_across_ranks(free_bytes: int) -> int:
     """Return the smallest warmup memory budget among the ranks running the batch.
 
     The V2 warmup builds synthetic batches and runs them through the model on every
@@ -210,13 +210,19 @@ def _min_free_bytes_across_ranks(free_bytes: int, device: str | torch.device = "
     A2: 147 vs 151 tokens -> 29 vs 30 warmup requests), which deadlocks the
     collectives inside the warmup and leaves the device idle until the sync
     watchdog fires (507034).
+
+    The reduction must stay on the existing gloo CPU group: issuing the first
+    collective on the default/NPU HCCL group at this point lazily allocates a
+    multi-GiB HCCL buffer while the device is already nearly full, which OOMs
+    engine startup.
     """
     if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
         return free_bytes
-    if torch.distributed.get_world_size() <= 1:
+    world = get_world_group()
+    if world.world_size <= 1:
         return free_bytes
-    budget = torch.tensor([free_bytes], dtype=torch.int64, device=device)
-    torch.distributed.all_reduce(budget, op=torch.distributed.ReduceOp.MIN)
+    budget = torch.tensor([free_bytes], dtype=torch.int64, device="cpu")
+    torch.distributed.all_reduce(budget, op=torch.distributed.ReduceOp.MIN, group=world.cpu_group)
     return int(budget.item())
 
 
