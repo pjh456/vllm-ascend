@@ -358,9 +358,10 @@ def uses_request_superset_pages(
     request_page_limit: int = 0,
     *,
     superset_page_budget_ok: bool = False,
+    residual_tokens: int = GBSA_RESIDUAL_TOKENS,
 ) -> bool:
     """Return whether union page marking ignores per-layer sparse indices."""
-    groups = indices.shape[1] - GBSA_RESIDUAL_TOKENS
+    groups = indices.shape[1] - residual_tokens
     return bool(request_page_limit) or (
         indices.shape[0] * groups >= _SPARSE_MARK_ELEMENT_THRESHOLD
         and (superset_page_budget_ok or 0 < table.shape[0] * table.shape[1] <= _REQUEST_SUPERSET_PAGE_LIMIT)
@@ -407,15 +408,17 @@ def prepare_union_pages(
     history_lengths=None,
     active_table_cols: int = 0,
     superset_page_budget_ok: bool = False,
+    residual_tokens: int = GBSA_RESIDUAL_TOKENS,
 ):
     if num_pages <= 0:
         raise ValueError("Union page pool must be nonempty")
-    groups = indices.shape[1] - GBSA_RESIDUAL_TOKENS
+    groups = indices.shape[1] - residual_tokens
     use_request_superset = uses_request_superset_pages(
         indices,
         table,
         request_page_limit,
         superset_page_budget_ok=superset_page_budget_ok,
+        residual_tokens=residual_tokens,
     )
     if use_request_superset:
         cols = min(request_page_limit, table.shape[1]) if request_page_limit else table.shape[1]

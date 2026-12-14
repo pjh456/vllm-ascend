@@ -122,6 +122,7 @@ from .capabilities import use_qsa_hotpath
 from .gbsa import (
     C8_PROBABILITY_QUANT_SCALE,
     GBSA_PAGE_SIZE,
+    GBSA_RESIDUAL_TOKENS,
     MXFP8_HEAD_DIM,
     qsa_gbsa_attention,
     qsa_int8_c8_attention,
@@ -708,6 +709,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         projected_index_query: torch.Tensor | None = None,
         projected_index_key: torch.Tensor | None = None,
         indexer_pcp_payload: torch.Tensor | None = None,
+        pack_output: bool = True,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Run separate Ascend preparation with main's packed-input ABI."""
         del attn, qkv, slot_mapping, gate_out
@@ -715,6 +717,13 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         if metadata is None:
             if self.skip_topk and out is not None:
                 return out, None
+            if not pack_output:
+                return torch.full(
+                    (hidden_states.shape[0], self.token_topk // self.compress_ratio),
+                    -1,
+                    dtype=torch.int32,
+                    device=hidden_states.device,
+                ), None
             if out is not None:
                 out.fill_(-1)
                 return out, None
@@ -767,6 +776,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 main_value_cache=main_value_cache,
                 main_slot_mapping=main_slot_mapping,
                 main_source_row_map=main_source_row_map,
+                pack_output=pack_output,
             ),
             None,
         )
@@ -995,10 +1005,13 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         main_value_cache: torch.Tensor | None = None,
         main_slot_mapping: torch.Tensor | None = None,
         main_source_row_map: torch.Tensor | None = None,
+        pack_output: bool = True,
     ) -> torch.Tensor:
         keys = self.compressed_key_cache.kv_cache
         indexer_format = getattr(self, "qsa_indexer_format", None)
         kwargs = {} if indexer_format is None else {"indexer_format": indexer_format}
+        if not pack_output:
+            kwargs["pack_output"] = False
         main_store_args = (main_key, main_value, main_key_cache, main_value_cache, main_slot_mapping)
         if use_qsa_hotpath() and all(arg is not None for arg in main_store_args):
             kwargs.update(
@@ -1032,6 +1045,33 @@ def _compact_qsa_indices(layer, num_tokens: int) -> torch.Tensor:
     return layer.topk_indices_buffer[:num_tokens, : _compact_qsa_width(layer)]
 
 
+def _can_skip_union_group_pack(
+    layer: Any,
+    metadata: Any,
+    num_tokens: int,
+    *,
+    fused_main_store: bool,
+) -> bool:
+    """Return whether every live row is Union prefill that can consume raw QLI groups."""
+    if fused_main_store or num_tokens <= 0:
+        return False
+    indexer = getattr(layer, "indexer", None)
+    if indexer is None or getattr(indexer, "skip_topk", False):
+        return False
+    if getattr(layer, "hisparse_cache", None) is not None:
+        return False
+    layer_name = getattr(layer, "layer_name", "")
+    # MTP prefill populates its top-k buffer for later skip_topk draft steps.
+    if getattr(layer, "is_mtp_qsa", False) or "mtp" in layer_name.split("."):
+        return False
+    plan = getattr(metadata, "qsa_request_plan", None)
+    if plan is None or getattr(plan, "decode_spans", ()):
+        return False
+    if getattr(plan, "covered_rows", -1) != num_tokens:
+        return False
+    return bool(getattr(plan, "union_batches", ()))
+
+
 def _prepare_step_union_layout(
     metadata,
     num_pages: int,
@@ -1039,6 +1079,8 @@ def _prepare_step_union_layout(
     positions: torch.Tensor,
     lengths: torch.Tensor,
     token_to_req: torch.Tensor,
+    *,
+    residual_tokens: int = GBSA_RESIDUAL_TOKENS,
 ) -> UnionPageLayout:
     """Use identical page bounds and cache keys for metadata priming and forward."""
     rows = metadata.num_actual_tokens
@@ -1057,6 +1099,7 @@ def _prepare_step_union_layout(
         single_seq_len_bound=getattr(metadata, "qsa_single_seq_len_bound", None),
         active_table_cols=getattr(metadata, "qsa_step_union_active_cols", 0),
         superset_page_budget_ok=getattr(metadata, "qsa_step_union_superset_ok", False),
+        residual_tokens=residual_tokens,
     )
 
 
@@ -1136,6 +1179,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         logical_positions: torch.Tensor | None = None,
         seq_lens: torch.Tensor | None = None,
         current_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        selected_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if logical_positions is None or seq_lens is None:
             raise NotImplementedError(
@@ -1151,6 +1195,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             logical_positions,
             seq_lens,
             current_kv,
+            selected_indices=selected_indices,
         )
 
     def _dispatch_qsa(
@@ -1164,6 +1209,8 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         logical_positions: torch.Tensor,
         seq_lens: torch.Tensor,
         current_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        *,
+        selected_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run Union for planned prefill batches and format-specific GBSA otherwise."""
         num_tokens = attn_metadata.num_actual_tokens
@@ -1175,7 +1222,18 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         if num_tokens == 0:
             output.zero_()
             return output
-        compact_indices = _compact_qsa_indices(layer, num_tokens)
+        raw_groups = selected_indices is not None
+        if raw_groups:
+            if selected_indices.ndim != 2 or selected_indices.shape[0] != num_tokens:
+                raise ValueError("QSA raw Union group indices must match the live row count")
+            if request_plan is None:
+                raise ValueError("QSA raw Union group indices require a request plan")
+            if getattr(request_plan, "decode_spans", ()):
+                raise ValueError("QSA raw Union group indices cannot serve decode spans")
+            compact_indices = selected_indices
+        else:
+            compact_indices = _compact_qsa_indices(layer, num_tokens)
+        residual_tokens = 0 if raw_groups else GBSA_RESIDUAL_TOKENS
         key_cache, value_cache = kv_cache[:2]
         key_cache = canonicalize_singleton_dim_strides(key_cache)
         value_cache = canonicalize_singleton_dim_strides(value_cache)
@@ -1187,7 +1245,13 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 if current_kv is None:
                     raise ValueError("C8 Union prefill requires current K/V")
                 layout = _prepare_step_union_layout(
-                    attn_metadata, kv_cache[0].shape[0], compact_indices, logical_positions, seq_lens, token_to_req
+                    attn_metadata,
+                    kv_cache[0].shape[0],
+                    compact_indices,
+                    logical_positions,
+                    seq_lens,
+                    token_to_req,
+                    residual_tokens=residual_tokens,
                 )
                 table, request_plan = layout.block_table, layout.request_plan
                 v_scale = layer.fa_v.scale if kv_format is QSAKVCacheFormat.INT8_C8 else None
@@ -1200,6 +1264,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                     restore_indices=layout.restore_indices,
                 )
                 logger.info_once("QSA Union prefill uses step-local BF16 pages from the C8 cache.")
+            dispatch_kwargs = {"residual_tokens": residual_tokens} if raw_groups else {}
             return dispatch_qsa_attention(
                 query[:num_tokens],
                 key_cache,
@@ -1211,6 +1276,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 seq_lens,
                 output[:num_tokens],
                 request_plan,
+                **dispatch_kwargs,
             )
 
         if kv_format is QSAKVCacheFormat.INT8_C8:
@@ -2419,6 +2485,13 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
 
         # Main's indexer returns (selection, prepared main outputs).  On the
         # supported non-PCP layout, its LIv2 pack launch also stores main K/V.
+        skip_union_pack = _can_skip_union_group_pack(
+            self,
+            main_metadata,
+            num_tokens,
+            fused_main_store=can_fuse_main_store,
+        )
+        indexer_kwargs = {"pack_output": False} if skip_union_pack else {}
         selected = self.indexer(
             hidden_states,
             positions,
@@ -2434,8 +2507,12 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             projected_index_query=projected_index_query,
             projected_index_key=projected_index_key,
             indexer_pcp_payload=indexer_pcp_payload,
+            **indexer_kwargs,
         )[0]
-        if selected.shape != (num_tokens, self.indexer.output_width):
+        expected_width = (
+            self.indexer.token_topk // self.indexer.compress_ratio if skip_union_pack else self.indexer.output_width
+        )
+        if selected.shape != (num_tokens, expected_width):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
         if hisparse:
             from .hisparse import run_qsa_hisparse
@@ -2457,6 +2534,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         # `impl` is the class patched onto the upstream module, so its method
         # name and signature follow the tree's upstream ABI.
         impl: Any = self.impl
+        forward_kwargs = {"selected_indices": selected} if skip_union_pack else {}
         with attention_transfer_window():
             impl.forward(
                 self,
@@ -2468,6 +2546,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 logical_positions=side_metadata.logical_positions,
                 seq_lens=side_metadata.seq_lens,
                 current_kv=(write_key, write_value),
+                **forward_kwargs,
             )
         maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
 
