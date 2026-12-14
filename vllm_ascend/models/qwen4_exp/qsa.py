@@ -68,6 +68,7 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear
+from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import register_qsa_lightning_v2_warmup
 
 try:
     _qsa_rmsnorm_mrope = importlib.import_module("vllm_ascend.ops.triton.qwen4_exp.qsa_rmsnorm_mrope")
@@ -541,6 +542,10 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
     if TYPE_CHECKING:
         raw_key_cache: QSARawKeyCache
         compressed_key_cache: qsa_indexer.QSACompressedKeyCache
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        register_qsa_lightning_v2_warmup(self.compress_ratio)
 
     def configure_cache_format(self, indexer_format: QSAIndexerFormat) -> None:
         """Apply the format resolved by the owning QSA layer before cache planning."""
