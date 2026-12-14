@@ -85,6 +85,7 @@ def test_constexprs_match_the_production_launch_config():
     from vllm_ascend.ops.triton.qwen4_exp.hc import (
         grouped_gemma_rmsnorm_config,
         hc_combine_config,
+        hc_combine_final_config,
         hc_combine_norm_config,
         hc_gate_mix_config,
         hc_gate_mix_row_block_config,
@@ -105,7 +106,7 @@ def test_constexprs_match_the_production_launch_config():
             hc_combine_config(dim, _HC_COUNT, has_injection, 512) for has_injection in (True, False)
         ],
         warmup._HC_COMBINE_FINAL_KERNEL: [
-            hc_combine_config(dim, _HC_COUNT, has_injection, 1024) for has_injection in (True, False)
+            hc_combine_final_config(dim, _HC_COUNT, has_injection, False) for has_injection in (True, False)
         ],
         warmup._HC_COMBINE_NORM_KERNEL: [
             hc_combine_norm_config(

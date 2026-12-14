@@ -31,7 +31,6 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTens
 
 from vllm_ascend.ops.triton.qwen4_exp.hc import (
     _HC_COMBINE_BLOCK_SIZE,
-    _HC_COMBINE_FINAL_BLOCK_SIZE,
     _grouped_gemma_rmsnorm_kernel,
     _hc_combine_final_kernel,
     _hc_combine_kernel,
@@ -41,6 +40,7 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
     _hc_silu_kernel,
     grouped_gemma_rmsnorm_config,
     hc_combine_config,
+    hc_combine_final_config,
     hc_combine_norm_config,
     hc_gate_mix_config,
     hc_gate_mix_row_block_config,
@@ -212,6 +212,33 @@ def _hc_combine_cases(
     return cases
 
 
+def _hc_combine_final_cases(config: Qwen4ExpWarmupConfig) -> list[dict[str, Any]]:
+    """Final-combine variants; the fused TextGatedResidual injection is a
+    contiguous [tokens, hc_count] tensor."""
+    dim = config.combine_dim
+    cases = []
+    for has_injection in (True, False):
+        injection = (
+            _tensor(config.dtype, (_WARMUP_ROWS, config.hc_count))
+            if has_injection
+            else _tensor(config.dtype, (_WARMUP_ROWS, dim))
+        )
+        cases.append(
+            dict(
+                residual_ptr=_tensor(config.dtype, (_WARMUP_ROWS, dim)),
+                block_output_ptr=_tensor(config.dtype, (_WARMUP_ROWS, config.group_dim)),
+                injection_ptr=injection,
+                output_ptr=_tensor(config.dtype, (_WARMUP_ROWS, dim)),
+                stride_residual_row=dim,
+                stride_block_row=config.group_dim,
+                stride_injection_row=config.hc_count if has_injection else 0,
+                stride_output_row=dim,
+                **hc_combine_final_config(dim, config.hc_count, has_injection, False),
+            )
+        )
+    return cases
+
+
 def _hc_combine_norm_cases(config: Qwen4ExpWarmupConfig) -> list[dict[str, Any]]:
     dim = config.combine_dim
     cases = []
@@ -273,7 +300,7 @@ def qwen4exp_warmup_variants(config: Qwen4ExpWarmupConfig) -> list[tuple[Qwen4Ex
         # tensor instead of a column slice of the merged projection.
         (
             _HC_COMBINE_FINAL_KERNEL,
-            _hc_combine_cases(config, _HC_COMBINE_FINAL_BLOCK_SIZE, config.hc_count),
+            _hc_combine_final_cases(config),
         ),
         (_HC_COMBINE_NORM_KERNEL, _hc_combine_norm_cases(config)),
     ]
