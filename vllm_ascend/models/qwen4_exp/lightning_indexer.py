@@ -229,11 +229,7 @@ def _prepare_request_batched_lightning_v2(
         field = "qsa_c8_lightning_v2_metadata"
         query, compressed_key_cache = query_codes, key_view
     else:
-        # CANN checks even singleton-axis strides strictly. Cache views may have
-        # an arbitrary stride on the size-one head axis; normalize metadata only,
-        # preserving storage, storage offset and the physical stride between pages.
-        if isinstance(compressed_key_cache, torch.Tensor):
-            compressed_key_cache = canonicalize_singleton_dim_strides(compressed_key_cache)
+        # Cache views were already normalized by the caller entry point.
         # Reuse the per-step prepared inputs when the producer already built them.
         weights = getattr(attn_metadata, "qsa_score_weights", None)
         compressed_lengths = getattr(attn_metadata, "qsa_compressed_lengths", None)
