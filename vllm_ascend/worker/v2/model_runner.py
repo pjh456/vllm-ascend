@@ -681,35 +681,50 @@ class NPUModelRunner(GPUModelRunner):
             self.kv_connector = adapt_pcp_hisparse_connector(self)
             self.kv_connector = overlap_target_host_mirror(self)
 
-    def shutdown(self) -> None:
-        from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
-
-        expert_offload.shutdown(self)
-        cow_page_views = getattr(self, "_cow_page_views", None)
-        if cow_page_views is not None:
-            cow_page_views.clear()
-
-        model = getattr(self, "model", None)
+    def _collect_host_offload_owners(self) -> list:
+        """Return pending and live model host-offload owners without duplicates."""
+        released = getattr(self, "_host_offload_released", ())
         # Include private/shared UVA owners, which have no MemFabric client.
-        shared_embeddings = list(getattr(self, "_shared_engram_shutdown_pending", None) or [])
+        owners = [
+            owner
+            for owner in (getattr(self, "_shared_engram_shutdown_pending", None) or [])
+            if id(owner) not in released
+        ]
+        seen = {id(owner) for owner in owners}
+        model = getattr(self, "model", None)
         if model is not None:
-            owner_ids = {id(owner) for owner in shared_embeddings}
-            shared_embeddings.extend(
-                module
-                for module in model.modules()
-                if id(module) not in owner_ids and callable(getattr(module, "close_host_offload", None))
-            )
-        config = self.ascend_config.ascend_compilation_config
-        if config.enable_static_kernel and not config.enable_npugraph_ex:
-            torch.npu.synchronize()
-            breakable_cudagraph.BreakableCUDAGraphWrapper.clear_all_graphs()
-            CUDAGraphWrapper.clear_all_graphs()
-        self._shared_engram_shutdown_pending = shared_embeddings
-        if not getattr(self, "_shared_engram_parent_stopped", False):
-            super().shutdown()
-            self._shared_engram_parent_stopped = True
+            for module in model.modules():
+                if (
+                    id(module) not in seen
+                    and id(module) not in released
+                    and callable(getattr(module, "close_host_offload", None))
+                ):
+                    seen.add(id(module))
+                    owners.append(module)
+        return owners
+
+    def release_host_offload(self) -> None:
+        """Release registered host offload tables, safely repeatable.
+
+        This runs before KV transfer shutdown in the worker so MemFabric's
+        device reset cannot tear down the CANN context before PLE/Engram host
+        registrations are unregistered and freed. The model runner shutdown
+        keeps calling it as an idempotent fallback for failures and paths that
+        call shutdown directly.
+        """
+        released = getattr(self, "_host_offload_released", None)
+        if released is None:
+            released = set()
+            self._host_offload_released = released
+        owners = [owner for owner in self._collect_host_offload_owners() if id(owner) not in released]
+        # Retain every still-live owner before running any close so a failure
+        # (or the parent deleting ``model``) leaves cleanup retryable.
+        self._shared_engram_shutdown_pending = owners
+        if not owners:
+            return
+
         first_error = None
-        for embedding in shared_embeddings:
+        for embedding in owners:
             if getattr(embedding, "local_vmm", False) is True:
                 continue
             try:
@@ -717,9 +732,13 @@ class NPUModelRunner(GPUModelRunner):
             except Exception as exc:
                 if first_error is None:
                     first_error = exc
+            else:
+                released.add(id(embedding))
         if first_error is not None:
+            self._shared_engram_shutdown_pending = [owner for owner in owners if id(owner) not in released]
             raise first_error
-        pending = [owner for owner in shared_embeddings if getattr(owner, "local_vmm", False) is True]
+
+        pending = [owner for owner in owners if getattr(owner, "local_vmm", False) is True]
         self._shared_engram_shutdown_pending = pending
         if pending:
             from vllm_ascend.models.deepseek_v41.engram.local_shared_vmm import EngramSharedReleaseError
@@ -731,9 +750,30 @@ class NPUModelRunner(GPUModelRunner):
                 except EngramSharedReleaseError as exc:
                     errors.append(str(exc))
                 else:
+                    released.add(id(pending[index]))
                     del pending[index]
             if errors:
                 raise EngramSharedReleaseError("; ".join(errors))
+
+    def shutdown(self) -> None:
+        from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
+
+        expert_offload.shutdown(self)
+        cow_page_views = getattr(self, "_cow_page_views", None)
+        if cow_page_views is not None:
+            cow_page_views.clear()
+
+        shared_embeddings = self._collect_host_offload_owners()
+        config = self.ascend_config.ascend_compilation_config
+        if config.enable_static_kernel and not config.enable_npugraph_ex:
+            torch.npu.synchronize()
+            breakable_cudagraph.BreakableCUDAGraphWrapper.clear_all_graphs()
+            CUDAGraphWrapper.clear_all_graphs()
+        self._shared_engram_shutdown_pending = shared_embeddings
+        if not getattr(self, "_shared_engram_parent_stopped", False):
+            super().shutdown()
+            self._shared_engram_parent_stopped = True
+        self.release_host_offload()
 
     def _register_sparse_kv_caches(self, kv_caches: dict[str, Any]) -> None:
         """Bind host pools before the V2 KV connector registers its destinations."""
