@@ -66,6 +66,7 @@ def _make_qsa(monkeypatch, *, cache_dtype="mxfp8", draft=False, heads=1):
     def init_indexer(self, **kwargs):
         torch.nn.Module.__init__(self)
         self.index_head_dim = 128
+        self.compress_ratio = 4
         self.raw_key_cache = SimpleNamespace()
         self.compressed_key_cache = SimpleNamespace(dtype=torch.bfloat16, head_size=128)
 
