@@ -96,7 +96,9 @@ def _run_qsa_owner(
         logical_positions=torch.arange(4),
         seq_lens=torch.tensor([12], dtype=torch.int32),
     )
-    monkeypatch.setattr(qsa, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"main": main, "raw": side}))
+    monkeypatch.setattr(
+        qsa, "get_forward_context", lambda: SimpleNamespace(attn_metadata={layer_name: main, "raw": side})
+    )
     monkeypatch.setattr(qsa, "wait_for_kv_layer_from_connector", lambda _: None)
     monkeypatch.setattr(qsa, "maybe_save_kv_layer_to_connector", lambda *_: None)
 
@@ -177,7 +179,9 @@ def test_dispatch_qsa_consumes_raw_groups_without_tail(monkeypatch):
     def dispatch(query, key_cache, value_cache, compact_indices, *args, **kwargs):
         captured["indices"] = compact_indices
         captured["residual_tokens"] = kwargs.get("residual_tokens")
-        return args[-1]
+        # The real call ends with (..., output[:num_tokens], request_plan); return
+        # the live output buffer so the identity assertion below holds.
+        return output
 
     monkeypatch.setattr(qsa, "dispatch_qsa_attention", dispatch)
     impl = object.__new__(qsa.AscendQSAImpl)
