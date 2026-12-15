@@ -333,6 +333,11 @@ def qsa_select_paged_tokens_lightning_v2(
     group IDs are returned and ``out`` is left untouched. Union prefill consumes
     this tensor directly; callers must not combine it with fused main-KV stores.
     """
+    # CANN checks even singleton-axis strides strictly. Cache views may have
+    # an arbitrary stride on the size-one head axis; normalize metadata only,
+    # preserving storage, storage offset and the physical stride between pages.
+    if isinstance(compressed_key_cache, torch.Tensor):
+        compressed_key_cache = canonicalize_singleton_dim_strides(compressed_key_cache)
     rows = query.shape[0]
     requests = attn_metadata.seq_lens.shape[0]
     if not pack_output and main_key is not None:
