@@ -229,6 +229,19 @@ class TestDeviceInfo(unittest.TestCase):
         self.assertEqual(affinity, expected)
 
     @patch("vllm_ascend.cpu_binding.execute_command")
+    def test_parse_topo_affinity_maps_partial_container_physical_ids_to_logic_ids(self, mock_execute_command):
+        device_info = object.__new__(DeviceInfo)
+        # Decode container exposes host NPU 4-7 as Chip Logic IDs 0-3.
+        device_info.npu_map_info = {"4": {"0": "0"}, "5": {"0": "1"}}
+        mock_execute_command.return_value = (
+            "       NPU4       NPU5       CPU Affinity\n"
+            "NPU4       X          HCCS       0-23\n"
+            "NPU5       HCCS       X          0-23",
+            0,
+        )
+        self.assertEqual(device_info.parse_topo_affinity(), {0: list(range(24)), 1: list(range(24))})
+
+    @patch("vllm_ascend.cpu_binding.execute_command")
     def test_parse_topo_affinity_skips_affinity_header_and_non_npu_rows(self, mock_execute_command):
         device_info = object.__new__(DeviceInfo)
         mock_execute_command.return_value = (

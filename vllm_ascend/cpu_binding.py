@@ -208,6 +208,23 @@ class DeviceInfo:
                     return self.expand_cpu_list(line.split()[1])
         raise RuntimeError("Can not found specific 'Cpus_allowed_list' in the '/proc/self/status' file.")
 
+    def resolve_topo_npu_id(self, topo_npu_id: int) -> int:
+        """Map an npu-smi topo row NPU ID to the logical NPU ID used by vLLM.
+
+        In a container that exposes a subset of A2 devices (for example
+        /dev/davinci4-7 with ASCEND_RT_VISIBLE_DEVICES=0,1,2,3), npu-smi topo
+        keeps the host physical NPU IDs in its row labels, while npu-smi info -m
+        and the vLLM worker IDs use container-local Chip Logic IDs.  Translate
+        single-chip physical rows to their logical IDs.  Multi-chip boards
+        already address rows independently and are kept unchanged.
+        """
+        chip_map = getattr(self, "npu_map_info", {}).get(str(topo_npu_id))
+        if chip_map and len(chip_map) == 1:
+            logic_id = next(iter(chip_map.values()))
+            if logic_id.isdigit():
+                return int(logic_id)
+        return topo_npu_id
+
     def parse_topo_affinity(self) -> dict[int, list[int]]:
         affinity: dict[int, list[int]] = {}
         affinity_message, _ = execute_command(["npu-smi", "info", "-t", "topo"])
@@ -219,7 +236,8 @@ class DeviceInfo:
                     continue
                 last_part = parts[-1]
                 if self.is_cpu_list(last_part):
-                    affinity[int(npu_match.group(1))] = self.expand_cpu_list(last_part)
+                    topo_npu_id = int(npu_match.group(1))
+                    affinity[self.resolve_topo_npu_id(topo_npu_id)] = self.expand_cpu_list(last_part)
         return affinity
 
 
