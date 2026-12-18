@@ -208,6 +208,23 @@ class DeviceInfo:
                     return self.expand_cpu_list(line.split()[1])
         raise RuntimeError("Can not found specific 'Cpus_allowed_list' in the '/proc/self/status' file.")
 
+    def _topo_affinity_keys(self, physical_npu_id: int) -> list[int]:
+        """Map a topo row's physical NPU ID to its runtime chip logic ID(s).
+
+        ``npu-smi info -t topo`` labels rows with the host physical NPU ID,
+        while worker binding and the process table use chip logic IDs. They
+        coincide when the container exposes devices 0..N, but differ when a
+        container exposes a later slice (e.g. davinci4..7 map to logic 0..3).
+        """
+        chip_map = getattr(self, "npu_map_info", {}).get(str(physical_npu_id), {})
+        logic_ids: list[int] = []
+        for logic_str in chip_map.values():
+            if logic_str and logic_str.isdigit():
+                logic_id = int(logic_str)
+                if logic_id not in logic_ids:
+                    logic_ids.append(logic_id)
+        return logic_ids or [physical_npu_id]
+
     def parse_topo_affinity(self) -> dict[int, list[int]]:
         affinity: dict[int, list[int]] = {}
         affinity_message, _ = execute_command(["npu-smi", "info", "-t", "topo"])
@@ -219,7 +236,9 @@ class DeviceInfo:
                     continue
                 last_part = parts[-1]
                 if self.is_cpu_list(last_part):
-                    affinity[int(npu_match.group(1))] = self.expand_cpu_list(last_part)
+                    cpus = self.expand_cpu_list(last_part)
+                    for logic_id in self._topo_affinity_keys(int(npu_match.group(1))):
+                        affinity[logic_id] = list(cpus)
         return affinity
 
 
