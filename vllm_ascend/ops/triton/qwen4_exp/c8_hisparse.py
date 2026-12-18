@@ -157,7 +157,6 @@ def _prepare_qsa_int8_c8_decode_layout_kernel(
     page_stride,
     physical_stride,
     GROUPS: tl.constexpr,
-    SEARCH_STEPS: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     PRIVATE_PAGES: tl.constexpr,
@@ -170,26 +169,17 @@ def _prepare_qsa_int8_c8_decode_layout_kernel(
     tail_width: tl.constexpr = GROUP_SIZE - 1
     logical_width: tl.constexpr = group_width + tail_width
     compact_width: tl.constexpr = GROUPS + tail_width
-    columns = group[:, None] * GROUP_SIZE + lane[None, :]
     row = physical_ptr + query * physical_stride
+    columns = group[:, None] * GROUP_SIZE + lane[None, :]
     source = tl.load(row + columns)
     virtual = _qsa_c8_virtual_row(source, source_pages, page_stride, PAGE_SIZE)
     valid_group = tl.min((virtual >= 0).to(tl.int32), 1)
     group_count = tl.sum(valid_group, 0)
-    if tl.sum((valid_group * (group >= group_count).to(tl.int32)), 0) != 0:
-        # Only internal holes need a scan. Read back ranks using a binary
-        # search so the writes are contiguous even on older Ascend compilers.
-        prefix = tl.cumsum(valid_group, 0)
-        desired_rank = tl.minimum(group, group_count - 1)
-        low = tl.full((GROUPS,), 0, tl.int32)
-        high = tl.full((GROUPS,), GROUPS - 1, tl.int32)
-        for _ in tl.range(SEARCH_STEPS, loop_unroll_factor=1):
-            mid = (low + high) // 2
-            advance = tl.gather(prefix, mid, axis=0) <= desired_rank
-            low = tl.where(advance, mid + 1, low)
-            high = tl.where(advance, high, mid)
-        source = tl.load(row + low[:, None] * GROUP_SIZE + lane[None, :], group[:, None] < group_count, -1)
-        virtual = _qsa_c8_virtual_row(source, source_pages, page_stride, PAGE_SIZE)
+    # Scatter invalid groups behind the valid prefix instead of compacting
+    # the source with a binary search. The 512-group full tile previously
+    # exceeded A2 UB when the search buffers were live alongside the tile.
+    prefix = tl.cumsum(valid_group, 0)
+    dest_group = tl.where(valid_group != 0, prefix - 1, group_count + group - prefix)
 
     t0 = _qsa_c8_virtual_row(tl.load(row + group_width), source_pages, page_stride, PAGE_SIZE)
     t1 = _qsa_c8_virtual_row(tl.load(row + group_width + 1), source_pages, page_stride, PAGE_SIZE)
@@ -199,15 +189,25 @@ def _prepare_qsa_int8_c8_decode_layout_kernel(
     first = tl.where(v0, t0, tl.where(v1, t1, t2))
     second = tl.where(v0 & v1, t1, t2)
     tail_start = group_count * GROUP_SIZE
-    tail_virtual = _qsa_c8_tail_row(columns - tail_start, first, second, t2, tail_count)
-
+    tail_values = _qsa_c8_tail_row(lane, first, second, t2, tail_count)
+    # The three residual lanes attach to the first invalid group slot, or to
+    # the final three columns when every group is valid.
+    first_invalid = (valid_group == 0) & (group == prefix)
+    rows = tl.where(
+        valid_group[:, None] != 0,
+        virtual,
+        tl.where(first_invalid[:, None], tail_values[None, :], -1),
+    )
     virtual_row = virtual_ptr + query * logical_width
-    tl.store(virtual_row + columns, tl.where(group[:, None] < group_count, virtual, tail_virtual))
-    tail_virtual = _qsa_c8_tail_row(group_width + lane - tail_start, first, second, t2, tail_count)
-    tl.store(virtual_row + group_width + lane, tail_virtual, lane < tail_width)
+    tl.store(virtual_row + dest_group[:, None] * GROUP_SIZE + lane[None, :], rows)
+    tl.store(
+        virtual_row + group_width + lane,
+        tl.where(group_count == GROUPS, tail_values, -1),
+        lane < tail_width,
+    )
 
     compact_row = compact_ptr + query * compact_width
-    tl.store(compact_row + group, tl.where(group < group_count, group, -1))
+    tl.store(compact_row + dest_group, tl.where(valid_group != 0, dest_group, -1))
     tl.store(compact_row + GROUPS + lane, tl.where(lane < tail_count, tail_start + lane, -1), lane < tail_width)
     length = tail_start + tail_count
     tl.store(lengths_ptr + query, length)
@@ -276,7 +276,6 @@ def try_prepare_qsa_int8_c8_decode_layout(
         page_stride,
         physical.stride(0),
         GROUPS=groups,
-        SEARCH_STEPS=groups.bit_length() - 1,
         GROUP_SIZE=group_size,
         PAGE_SIZE=page_tokens,
         PRIVATE_PAGES=pages_per_query,
