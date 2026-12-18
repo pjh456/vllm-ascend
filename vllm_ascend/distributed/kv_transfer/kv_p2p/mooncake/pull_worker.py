@@ -1406,6 +1406,15 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
 
         return None
 
+    def _execute_read_transfer(
+        self,
+        session_id: str,
+        local_destinations: npt.NDArray[np.uint64],
+        remote_sources: npt.NDArray[np.uint64],
+        lengths: npt.NDArray[np.uint64],
+    ) -> int:
+        return batch_transfer_sync_read(self.engine, session_id, local_destinations, remote_sources, lengths)
+
     def _execute_tp_transfer_bucket(
         self,
         remote_pp_rank: int,
@@ -1470,7 +1479,12 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             }
         )
         transfer_start_time = time.perf_counter()
-        ret = batch_transfer_sync_read(self.engine, session_id, src_addrs, dst_addrs, lengths)
+        read_transfer = getattr(self, "_execute_read_transfer", None)
+        ret = (
+            read_transfer(session_id, src_addrs, dst_addrs, lengths)
+            if callable(read_transfer)
+            else batch_transfer_sync_read(self.engine, session_id, src_addrs, dst_addrs, lengths)
+        )
         if ret < 0:
             if self.vllm_config.parallel_config.enable_fault_tolerance and metadata_snapshot is not None:
                 invalidate_cached_metadata(

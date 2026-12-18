@@ -287,10 +287,24 @@ def _contiguous_page_ranges(
 
 
 class _HiSparsePullThread(MooncakePullRecvingThread):
-    def __init__(self, *, qsa: bool = False, qsa_c8_layers: dict[int, _QSAC8Layer] | None = None, **kwargs) -> None:
+    def __init__(
+        self,
+        *,
+        qsa: bool = False,
+        qsa_c8_layers: dict[int, _QSAC8Layer] | None = None,
+        host_staging=None,
+        **kwargs,
+    ) -> None:
         super().__init__(**kwargs)
         self._qsa = qsa
         self._qsa_c8_layers = qsa_c8_layers or {}
+        self._host_staging = host_staging
+
+    def _execute_read_transfer(self, session_id, local_destinations, remote_sources, lengths) -> int:
+        staging = getattr(self, "_host_staging", None)
+        if staging is not None:
+            return staging.execute_read(self.engine, session_id, local_destinations, remote_sources, lengths)
+        return super()._execute_read_transfer(session_id, local_destinations, remote_sources, lengths)
 
     def _get_layer_remote_tp_rank_groups(
         self,
@@ -717,21 +731,37 @@ def _mla_components(
     return row_offset, components
 
 
+def _memfabric_host_staging_requested(transfer) -> bool:
+    extra = getattr(transfer, "kv_connector_extra_config", None) or {}
+    return bool(extra.get("memfabric_host_staging", False))
+
+
 class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
     _qsa = False
 
     def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
         # URMA is communication-based: both P sources and D Host/Indexer destinations need MRs.
+        # With SDMA HBM staging, Host DRAM is never registered: Host destinations land locally
+        # from the registered staging window instead of entering TransferEngine.
+        staging = getattr(self, "_host_staging", None)
         regions: dict[int, int] = {}
         for ptr, length in zip(ptrs, lengths, strict=True):
+            host_region = False
             for base, size in getattr(self, "_host_pool_regions", {}).items():
                 if base <= ptr < base + size:
                     if ptr + length > base + size:
                         raise ValueError("HiSparse transfer region exceeds its Host pool")
-                    # Register the owner once instead of overlapping per-layer Source views.
-                    ptr, length = base, size
+                    host_region = True
+                    if staging is None:
+                        # Register the owner once instead of overlapping per-layer Source views.
+                        ptr, length = base, size
                     break
+            if host_region and staging is not None:
+                continue
             regions[ptr] = max(regions.get(ptr, 0), length)
+        if staging is not None:
+            staging_ptr, staging_length = staging.register_region()
+            regions[staging_ptr] = max(regions.get(staging_ptr, 0), staging_length)
         super()._register_transfer_buffers(list(regions), list(regions.values()))
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor | list[torch.Tensor]]) -> None:
@@ -790,6 +820,11 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
         self._host_pool_regions = {
             cache.untyped_storage().data_ptr(): cache.untyped_storage().nbytes() for cache in source_parts
         }
+        self._host_staging = None
+        if host_group_ids and _memfabric_host_staging_requested(getattr(self, "kv_transfer_config", None)):
+            from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_staging import HiSparseHostStaging
+
+            self._host_staging = HiSparseHostStaging(self._host_pool_regions)
         for group_id in transfer_group_ids - host_group_ids:
             group = config.kv_cache_groups[group_id]
             if self._qsa:
@@ -848,8 +883,11 @@ class _HiSparsePDWorker(_HiSparseDestinationCaches, _MemFabricPullWorker):
 
     def _create_recving_thread(self, ready_event: threading.Event) -> MooncakePullRecvingThread:
         self._set_host_handshake_layout()
+        staging = getattr(self, "_host_staging", None)
+        staging_kwargs = {"host_staging": staging} if staging is not None else {}
         if not self._qsa:
-            return super()._create_recving_thread(ready_event)
+            thread_cls = self.receiving_thread_cls or _HiSparsePullThread
+            return self._build_recving_thread(thread_cls, ready_event, **staging_kwargs)
 
         metadata = self.xfer_handshake_metadata
         assert isinstance(metadata, MooncakeTransferMetadata)
@@ -864,7 +902,13 @@ class _HiSparsePDWorker(_HiSparseDestinationCaches, _MemFabricPullWorker):
             if kv_format is not QSAKVCacheFormat.BF16:
                 c8_layers[index] = _QSAC8Layer(kv_format, layer.head_dim, layer.num_kv_heads)
 
-        return self._build_recving_thread(_HiSparsePullThread, ready_event, qsa=True, qsa_c8_layers=c8_layers)
+        return self._build_recving_thread(
+            _HiSparsePullThread,
+            ready_event,
+            qsa=True,
+            qsa_c8_layers=c8_layers,
+            **staging_kwargs,
+        )
 
 
 class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
