@@ -19,8 +19,9 @@ MEMFABRIC_ROLE_DECODE = "Decode"
 _VALID_MEMFABRIC_ROLES = (MEMFABRIC_ROLE_PREFILL, MEMFABRIC_ROLE_DECODE)
 # MemFabric data-path protocol, selected via kv_connector_extra_config so this
 # module never needs to branch on machine type: sdma/device_rdma for A3 nodes,
-# device_urma for 950PR&950DT Products.
-_VALID_MEMFABRIC_TRANSFER_PROTOCOLS = ("sdma", "device_rdma", "device_urma")
+# device_urma for 950PR&950DT Products. host_tcp falls back to the host HCOM
+# TCP transport (no RDMA or device transport required).
+_VALID_MEMFABRIC_TRANSFER_PROTOCOLS = ("sdma", "device_rdma", "device_urma", "host_tcp")
 _DEFAULT_MEMFABRIC_TRANSFER_PROTOCOL = "sdma"
 
 
@@ -107,9 +108,11 @@ class GlobalMemfabricTE:
         ``transfer_protocol`` comes from
         ``kv_connector_extra_config["memfabric_transfer_protocol"]`` and selects
         the data path: ``sdma``/``device_rdma`` for A3 nodes, ``device_urma``
-        for 950PR&950DT Products. It defaults to ``sdma``, the memfabric_hybrid library
-        default, so launch scripts pick the value per machine type instead of
-        this module branching on hardware.
+        for 950PR&950DT Products, or ``host_tcp`` for hosts without RDMA/device
+        transport (host DRAM registration is supported on the TCP path). It
+        defaults to ``sdma``, the memfabric_hybrid library default, so launch
+        scripts pick the value per machine type instead of this module
+        branching on hardware.
         """
         if role not in _VALID_MEMFABRIC_ROLES:
             raise ValueError(f"Invalid MemFabric role {role!r}; expected one of {_VALID_MEMFABRIC_ROLES}")
@@ -165,11 +168,21 @@ class GlobalMemfabricTE:
         """
         from memfabric_hybrid import TransDataOpType  # type: ignore
 
+        host_tcp = getattr(TransDataOpType, "HOST_TCP", None)
+        if host_tcp is None:
+            # memfabric_hybrid 1.5's pybind enum omits the HOST_TCP member;
+            # enum value 4 selects the host TCP transport (HYBM protocol 16).
+            try:
+                host_tcp = TransDataOpType(4)
+            except (TypeError, ValueError):
+                host_tcp = None
         protocol_map = {
             "sdma": TransDataOpType.SDMA,
             "device_rdma": TransDataOpType.DEVICE_RDMA,
             "device_urma": TransDataOpType.DEVICE_URMA,
         }
+        if host_tcp is not None:
+            protocol_map["host_tcp"] = host_tcp
         protocol = self._transfer_protocol or _DEFAULT_MEMFABRIC_TRANSFER_PROTOCOL
         if protocol not in protocol_map:
             raise ValueError(

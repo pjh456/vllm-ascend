@@ -20,6 +20,7 @@ class _FakeTransDataOpType(Enum):
     SDMA = 1
     DEVICE_RDMA = 2
     DEVICE_URMA = 3
+    HOST_TCP = 4
 
 
 def _fake_memfabric(raw_engine: MagicMock) -> ModuleType:
@@ -173,6 +174,7 @@ def test_memfabric_transfer_protocol_defaults_to_sdma():
         ("sdma", _FakeTransDataOpType.SDMA),
         ("device_rdma", _FakeTransDataOpType.DEVICE_RDMA),
         ("device_urma", _FakeTransDataOpType.DEVICE_URMA),
+        ("host_tcp", _FakeTransDataOpType.HOST_TCP),
         (" DEVICE_URMA ", _FakeTransDataOpType.DEVICE_URMA),
     ],
 )
@@ -194,3 +196,26 @@ def test_memfabric_transfer_protocol_rejects_unknown_value():
 
     with pytest.raises(ValueError, match="Invalid MemFabric transfer_protocol"):
         manager.configure(role=MEMFABRIC_ROLE_DECODE, device_id=0, transfer_protocol="rocev2")
+
+
+def test_memfabric_host_tcp_falls_back_to_numeric_enum_without_member():
+    class _NoHostTcpTransDataOpType:
+        SDMA = 1
+        DEVICE_RDMA = 2
+        DEVICE_URMA = 3
+
+        def __new__(cls, value):
+            return value
+
+    raw_engine = MagicMock()
+    raw_engine.get_rpc_port.return_value = 23456
+    raw_engine.initialize.return_value = 0
+    module = _fake_memfabric(raw_engine)
+    module.TransDataOpType = _NoHostTcpTransDataOpType
+    manager = GlobalMemfabricTE()
+    manager.configure(role=MEMFABRIC_ROLE_PREFILL, device_id=0, transfer_protocol="host_tcp")
+
+    with patch.dict(sys.modules, {"memfabric_hybrid": module}):
+        manager.get_transfer_engine("127.0.0.1")
+
+    assert raw_engine.initialize.call_args.kwargs["data_op_type"] == 4
