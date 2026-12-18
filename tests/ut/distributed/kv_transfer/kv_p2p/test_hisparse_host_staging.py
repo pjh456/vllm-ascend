@@ -9,19 +9,44 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
     _HiSparsePDWorker,
     _HiSparsePullThread,
 )
-from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_staging import HiSparseHostStaging
+from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_staging import (
+    HiSparseHostStaging,
+    _StagingBank,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import transport
 
 
-def _make_staging(*, slot_bytes=8192, slots=2):
+def _make_staging(*, slot_bytes=8192, slots=2, banks=2, host_pool_regions=None):
     staging = HiSparseHostStaging.__new__(HiSparseHostStaging)
-    staging.host_pool_regions = {0x10000: 0x3000}
+    staging.host_pool_regions = host_pool_regions or {0x10000: 0x3000}
     staging.alignment = 4096
     staging.slot_bytes = slot_bytes
     staging.slots = slots
     staging.ptr = 0x20000000
     staging.nbytes = slot_bytes * slots
+    bank_count = min(banks, slots)
+    bank_window = slots // bank_count
+    staging._banks = tuple(
+        _StagingBank(slot_base=index * bank_window, slot_count=bank_window, stream=None)
+        for index in range(bank_count)
+    )
+    staging._stream = None
     return staging
+
+
+class _FakeEvent:
+    def synchronize(self):
+        pass
+
+
+def _bank_for_ptr(staging, ptr):
+    offset = ptr - staging.ptr
+    for index, bank in enumerate(staging._banks):
+        start = bank.slot_base * staging.slot_bytes
+        end = (bank.slot_base + bank.slot_count) * staging.slot_bytes
+        if start <= offset < end:
+            return index, bank
+    raise AssertionError(f"staging pointer {ptr:#x} is outside the banks")
 
 
 def test_staging_reads_device_directly_and_lands_host_through_slots():
@@ -33,10 +58,12 @@ def test_staging_reads_device_directly_and_lands_host_through_slots():
         reads.append((local.tolist(), remote.tolist(), lengths.tolist()))
         return 0
 
-    def land(staging_ptrs, destinations, lengths):
+    def submit_land(bank, staging_ptrs, destinations, lengths):
         landings.append((list(staging_ptrs), list(destinations), list(lengths)))
+        bank.event = _FakeEvent()
+        bank.pending = True
 
-    staging._land = land
+    staging._submit_land = submit_land
     engine = object()
     # Device destination goes straight through; Host range (0x10400, 10000 bytes)
     # starts 0x400 into a 4 KiB page and splits across two 8 KiB slots.
@@ -60,6 +87,85 @@ def test_staging_reads_device_directly_and_lands_host_through_slots():
             assert staging.ptr <= ptr < staging.ptr + staging.nbytes
             assert (ptr - staging.ptr) % 4096 == src % 4096
             assert length > 0
+    # Final drain leaves no bank with an outstanding landing.
+    assert all(not bank.pending for bank in staging._banks)
+
+
+def test_staging_overlaps_next_read_with_previous_landing_and_waits_before_reuse():
+    staging = _make_staging(slot_bytes=8192, slots=4, banks=2, host_pool_regions={0x10000: 0x30000})
+    events = []
+    pending_at_read = []
+
+    def read(_engine, _session, local, remote, lengths):
+        # No bank may be overwritten by a read while its previous landing is pending.
+        for ptr in local.tolist():
+            index, bank = _bank_for_ptr(staging, ptr)
+            assert not bank.pending, f"read reused bank {index} before its landing finished"
+        pending_at_read.append([bank.pending for bank in staging._banks])
+        events.append(("read", len(local), sum(lengths.tolist())))
+        return 0
+
+    def submit_land(bank, staging_ptrs, destinations, lengths):
+        bank.event = _FakeEvent()
+        bank.pending = True
+        events.append(("land", staging._banks.index(bank), len(staging_ptrs)))
+
+    real_wait = staging._wait_bank
+
+    def wait_bank(bank):
+        if bank.pending:
+            events.append(("wait", staging._banks.index(bank)))
+        real_wait(bank)
+
+    staging._submit_land = submit_land
+    staging._wait_bank = wait_bank
+    # Five aligned 8 KiB pieces -> batches of 2, 2, 1 -> banks 0, 1, 0.
+    ret = staging.execute_read(
+        object(),
+        "peer",
+        [0x10000],
+        [0x20000],
+        [5 * 8192],
+        read_fn=read,
+    )
+    assert ret == 0
+    assert [entry for entry in events if entry[0] == "read"] == [
+        ("read", 2, 16384),
+        ("read", 2, 16384),
+        ("read", 1, 8192),
+    ]
+    # The second read runs while bank 0's first landing is still in flight.
+    assert pending_at_read[1] == [True, False]
+    # Reusing bank 0 for the third batch waits for the first landing first.
+    assert events.index(("wait", 0)) < events.index(("read", 1, 8192))
+    assert not any(bank.pending for bank in staging._banks)
+
+
+def test_staging_drains_pending_landing_on_read_failure():
+    staging = _make_staging(slot_bytes=8192, slots=4, banks=2, host_pool_regions={0x10000: 0x30000})
+    calls = 0
+
+    def read(_engine, _session, local, remote, lengths):
+        nonlocal calls
+        calls += 1
+        return 0 if calls == 1 else -3
+
+    def submit_land(bank, staging_ptrs, destinations, lengths):
+        bank.event = _FakeEvent()
+        bank.pending = True
+
+    staging._submit_land = submit_land
+    ret = staging.execute_read(
+        object(),
+        "peer",
+        [0x10000],
+        [0x20000],
+        [5 * 8192],
+        read_fn=read,
+    )
+    assert ret == -3
+    assert calls == 2
+    assert not any(bank.pending for bank in staging._banks)
 
 
 def test_staging_rejects_range_crossing_host_pool_boundary():

@@ -6,11 +6,19 @@ A2 SDMA cannot register Host DRAM with MemFabric TransferEngine.  Redirect
 Host-destination reads through a registered NPU staging buffer, then land the
 copied bytes into the Host pool with a local D2H copy.  Device destinations
 such as the Indexer keep using the direct MemFabric path.
+
+The staging window is split into banks, each with its own NPU landing stream
+and completion event.  While a bank's D2H landing runs on its stream, the
+calling thread issues the next bank's blocking SDMA read.  A bank is only
+waited on before it is reused, and every bank is drained before returning so
+the Host pool holds all bytes when the pull completes.
 """
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -20,7 +28,18 @@ from vllm.logger import logger
 _STAGING_ALIGNMENT = 2 * 1024 * 1024
 _STAGING_SLOT_BYTES = 16 * 1024 * 1024
 _STAGING_SLOTS = 8
+_STAGING_BANKS = 2
 _DIRECTION_D2H = 1
+
+
+@dataclass
+class _StagingBank:
+    slot_base: int
+    slot_count: int
+    stream: Any
+    event: Any = None
+    pending: bool = False
+    inflight_tensors: tuple[torch.Tensor, ...] | None = None
 
 
 class HiSparseHostStaging:
@@ -35,11 +54,14 @@ class HiSparseHostStaging:
         device: torch.device | str | None = None,
         slot_bytes: int = _STAGING_SLOT_BYTES,
         slots: int = _STAGING_SLOTS,
+        banks: int = _STAGING_BANKS,
     ) -> None:
         if not host_pool_regions:
             raise ValueError("HiSparse Host staging requires a nonempty Host pool")
         if slots <= 0:
             raise ValueError("HiSparse Host staging requires at least one slot")
+        if banks <= 0:
+            raise ValueError("HiSparse Host staging requires at least one bank")
         if slot_bytes < self.alignment:
             raise ValueError("HiSparse Host staging slot is smaller than the 2 MiB alignment")
         self.host_pool_regions = {int(base): int(size) for base, size in host_pool_regions.items()}
@@ -59,12 +81,27 @@ class HiSparseHostStaging:
         self.tensor = tensor
         self.ptr = int(tensor.data_ptr())
         self.nbytes = total_bytes
-        self._stream = torch.npu.Stream()
+        # Round the bank count down to what the slot window can hold.  Slots
+        # beyond banks * bank_window stay idle but remain inside the registered
+        # allocation, mirroring the bounded staging window contract.
+        bank_count = min(int(banks), self.slots)
+        bank_window = self.slots // bank_count
+        self._banks = tuple(
+            _StagingBank(
+                slot_base=index * bank_window,
+                slot_count=bank_window,
+                stream=torch.npu.Stream(),
+            )
+            for index in range(bank_count)
+        )
+        self._stream = self._banks[0].stream
         logger.info(
-            "Allocated HiSparse Host staging buffer: bytes=%s slot_bytes=%s slots=%s device=%s",
+            "Allocated HiSparse Host staging buffer: bytes=%s slot_bytes=%s slots=%s banks=%s bank_slots=%s device=%s",
             self.nbytes,
             self.slot_bytes,
             self.slots,
+            len(self._banks),
+            bank_window,
             tensor.device,
         )
 
@@ -168,27 +205,132 @@ class HiSparseHostStaging:
         pieces: list[tuple[int, int, int, int]] = []
         for local_dst, remote_src, length in staged_ranges:
             pieces.extend(self._split_host_range(local_dst, remote_src, length))
-        for start in range(0, len(pieces), self.slots):
-            batch = pieces[start : start + self.slots]
-            staging_ptrs = [
-                self.ptr + slot * self.slot_bytes + page_offset
-                for slot, (_, _, _, page_offset) in enumerate(batch)
-            ]
-            remote_ptrs = [src for _, src, _, _ in batch]
-            chunk_lengths = [chunk for _, _, chunk, _ in batch]
-            ret = self._read(engine, session_id, staging_ptrs, remote_ptrs, chunk_lengths, read_fn)
-            if ret < 0:
-                return ret
-            self._land(staging_ptrs, [dst for dst, _, _, _ in batch], chunk_lengths)
-        return 0
 
-    def _land(self, staging_ptrs: Sequence[int], host_destinations: Sequence[int], lengths: Sequence[int]) -> None:
-        """Copy staged HBM bytes into the decoded Host Source via local D2H."""
+        banks = self._banks
+        bank_count = len(banks)
+        bank_window = banks[0].slot_count
+        started = time.perf_counter()
+        read_secs = 0.0
+        wait_secs = 0.0
+        ret = 0
+        try:
+            for batch_index, start in enumerate(range(0, len(pieces), bank_window)):
+                bank = banks[batch_index % bank_count]
+                batch = pieces[start : start + bank_window]
+                wait_started = time.perf_counter()
+                # Before reusing a bank, wait for its previous landing so the
+                # next SDMA read cannot overwrite bytes still being copied out.
+                self._wait_bank(bank)
+                wait_secs += time.perf_counter() - wait_started
+
+                staging_ptrs = [
+                    self.ptr + (bank.slot_base + position) * self.slot_bytes + page_offset
+                    for position, (_, _, _, page_offset) in enumerate(batch)
+                ]
+                remote_ptrs = [src for _, src, _, _ in batch]
+                chunk_lengths = [chunk for _, _, chunk, _ in batch]
+                read_started = time.perf_counter()
+                ret = self._read(engine, session_id, staging_ptrs, remote_ptrs, chunk_lengths, read_fn)
+                read_secs += time.perf_counter() - read_started
+                if ret < 0:
+                    logger.error(
+                        "HiSparse Host staging batch read failed: session=%s batch=%s ranges=%s ret=%s",
+                        session_id,
+                        batch_index,
+                        len(batch),
+                        ret,
+                    )
+                    break
+                self._submit_land(
+                    bank,
+                    staging_ptrs,
+                    [dst for dst, _, _, _ in batch],
+                    chunk_lengths,
+                )
+        finally:
+            drain_started = time.perf_counter()
+            self._drain_banks()
+            wait_secs += time.perf_counter() - drain_started
+        logger.debug(
+            "HiSparse Host staging timing: session=%s batches=%s ranges=%s banks=%s total_ms=%.3f "
+            "read_ms=%.3f wait_ms=%.3f ret=%s",
+            session_id,
+            -(-len(pieces) // bank_window),
+            len(pieces),
+            bank_count,
+            (time.perf_counter() - started) * 1000.0,
+            read_secs * 1000.0,
+            wait_secs * 1000.0,
+            ret,
+        )
+        return ret
+
+    def _submit_land(
+        self,
+        bank: _StagingBank,
+        staging_ptrs: Sequence[int],
+        host_destinations: Sequence[int],
+        lengths: Sequence[int],
+    ) -> None:
+        """Queue a D2H landing on the bank's stream and return immediately."""
         if not hasattr(torch.ops._C_ascend, "swap_blocks_batch"):
             raise RuntimeError("HiSparse Host staging requires the Ascend swap_blocks_batch operator.")
         src = torch.tensor(list(staging_ptrs), dtype=torch.int64)
         dst = torch.tensor(list(host_destinations), dtype=torch.int64)
         sizes = torch.tensor(list(lengths), dtype=torch.int64)
-        with torch.npu.stream(self._stream):
-            torch.ops._C_ascend.swap_blocks_batch(src, dst, sizes, _DIRECTION_D2H)
-        self._stream.synchronize()
+        # Keep the descriptor tensors alive until the stream confirms the
+        # landing completed, mirroring the other staged Host landers.
+        bank.inflight_tensors = (src, dst, sizes)
+        try:
+            with torch.npu.stream(bank.stream):
+                torch.ops._C_ascend.swap_blocks_batch(src, dst, sizes, _DIRECTION_D2H)
+            if bank.event is None:
+                bank.event = torch.npu.Event()
+            bank.event.record(bank.stream)
+            bank.pending = True
+        except Exception:
+            # A failed launch or record leaves the bank's stream in an unknown
+            # state.  Confirm it stopped before another read may reuse the bank.
+            bank.stream.synchronize()
+            bank.pending = False
+            bank.event = None
+            bank.inflight_tensors = None
+            raise
+
+    @staticmethod
+    def _wait_bank(bank: _StagingBank) -> None:
+        """Wait for the bank's pending D2H landing to finish."""
+        if not bank.pending:
+            return
+        try:
+            bank.event.synchronize()
+        except Exception:
+            try:
+                bank.stream.synchronize()
+            except Exception:
+                pass
+            bank.pending = False
+            bank.event = None
+            bank.inflight_tensors = None
+            raise
+        bank.pending = False
+        bank.inflight_tensors = None
+
+    def _drain_banks(self) -> None:
+        """Confirm every bank's submitted D2H landing completed."""
+        first_error: BaseException | None = None
+        for bank in self._banks:
+            try:
+                self._wait_bank(bank)
+            except BaseException as error:
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
+
+    def _land(self, staging_ptrs: Sequence[int], host_destinations: Sequence[int], lengths: Sequence[int]) -> None:
+        """Synchronously land one batch through the first bank (single-bank fallback)."""
+        bank = self._banks[0]
+        self._wait_bank(bank)
+        self._submit_land(bank, staging_ptrs, host_destinations, lengths)
+        self._wait_bank(bank)
