@@ -671,10 +671,17 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 # KVPP and layerwise reuse can store indexer K and scales in
                 # separate buffers on the peer. Always advertise per-component
                 # indexer addresses even when packed into one local page.
+                qsa_fp8_indexer = (
+                    layer_name.endswith(".indexer.compressed_key_cache")
+                    and len(caches) == 2
+                    and caches[0].dtype == torch.float8_e4m3fn
+                    and caches[1].dtype == torch.float32
+                )
                 shared_page_metadata = (
                     self._get_shared_page_metadata(caches)
                     if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
                     and not isinstance(spec, AscendSFAIndexerCacheSpec)
+                    and not qsa_fp8_indexer
                     else None
                 )
                 if shared_page_metadata is not None and _is_component_major_mla_binding(spec, caches):

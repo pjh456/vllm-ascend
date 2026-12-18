@@ -6,7 +6,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from itertools import groupby
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import regex as re
 import torch
@@ -45,6 +45,9 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
     QSAMXSpec,
 )
 from vllm_ascend.models.qwen4_exp.qsa_quantization import INDEXER_HEAD_DIM, INDEXER_MXFP4_PACKET_BYTES
+
+if TYPE_CHECKING:
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     GBSA_PAGE_SIZE,
     INDEXER_MXFP4_KEY_BYTES,
@@ -1069,6 +1072,52 @@ def is_qsa_hisparse_enabled(vllm_config: VllmConfig) -> bool:
     return model_config is not None and model_config.hf_config.model_type == "qwen4_exp"
 
 
+def preserve_qsa_pd_indexer_pages(
+    vllm_config: VllmConfig, groups: list[KVCacheGroup], layer_configs: dict[str, KVCacheLayerConfig]
+) -> list[KVCacheGroup]:
+    """Keep QSA's original Indexer pages as the Mooncake wire pages."""
+    if not is_qsa_hisparse_enabled(vllm_config):
+        return groups
+
+    from vllm_ascend.hisparse.host_pool import uses_memfabric_pd
+
+    if not uses_memfabric_pd(vllm_config.kv_transfer_config):
+        return groups
+
+    from vllm.v1.kv_cache_interface import KVCacheGroupRole
+
+    groups = list(groups)
+    for index, group in enumerate(groups):
+        if group.role is not KVCacheGroupRole.HISPARSE_INDEXER or not group.layer_names:
+            continue
+        # Packing several Indexer pages into one pool block leaves gaps that
+        # Mooncake cannot express in its transfer metadata.
+        specs = {name: layer_configs[name].spec for name in group.layer_names}
+        (block_size,) = {spec.block_size for spec in specs.values()}
+        groups[index] = replace(group, block_size=block_size, kv_cache_specs=specs)
+    return groups
+
+
+def validate_qsa_c8_hisparse_transfer(vllm_config: VllmConfig) -> None:
+    """C8 QSA can import its Host Source only through the Decode-side Pull adapter."""
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    if transfer is not None and transfer.kv_connector == "MultiConnector" and transfer.kv_role == "kv_consumer":
+        children = transfer.kv_connector_extra_config.get("connectors", ())
+        consumer = {child.get("kv_connector"): child for child in children if child.get("kv_role") == "kv_consumer"}
+        mooncake = consumer.get("MooncakeConnectorV2", {}).get("kv_connector_extra_config") or {}
+        if (
+            "HiSparseConnector" in consumer
+            and mooncake.get("transfer_backend") == "memfabric"
+            and not mooncake.get("use_layerwise", False)
+        ):
+            return
+    raise NotImplementedError(
+        "QSA HiSparse requires BF16 KV outside Decode-side Mooncake MemFabric Pull. "
+        "For C8, configure a kv_consumer MultiConnector with HiSparseConnector and "
+        "MooncakeConnectorV2 using transfer_backend='memfabric' without layerwise transfer."
+    )
+
+
 def get_qwen4_exp_pool_bytes_per_block(
     kv_cache_groups: list[KVCacheGroupSpec],
 ) -> int | None:
@@ -1221,6 +1270,8 @@ __all__ = [
     "HIDDEN",
     "PLE",
     "QSAInt8C8Spec",
+    "preserve_qsa_pd_indexer_pages",
+    "validate_qsa_c8_hisparse_transfer",
     "QSAMXFP4Spec",
     "QSAMXFP8Spec",
     "QSA_COMPRESSED",

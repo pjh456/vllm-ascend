@@ -102,6 +102,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_kv_cache_groups,
     get_qwen4_exp_pool_bytes_per_block,
     is_qsa_hisparse_enabled,
+    preserve_qsa_pd_indexer_pages,
 )
 from vllm_ascend.models.step5.cache_config import (
     get_step5_kv_cache_config_from_groups,
@@ -259,7 +260,13 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if _is_hisparse_enabled(vllm_config):
             hisparse_groups = get_hybrid_sfa_hisparse_groups(vllm_config, configs)
             if hisparse_groups is None:
-                hisparse_groups = restore_c8_indexer_pages(super().get_kv_cache_groups(vllm_config, configs), configs)
+                hisparse_groups = super().get_kv_cache_groups(vllm_config, configs)
+                hisparse_groups = restore_c8_indexer_pages(hisparse_groups, configs)
+                hisparse_groups = preserve_qsa_pd_indexer_pages(vllm_config, hisparse_groups, configs)
+                if is_qsa_hisparse_enabled(vllm_config):
+                    from vllm_ascend.models.qwen4_exp.hisparse_indexer import compact_qsa_hisparse_indexer
+
+                    hisparse_groups = compact_qsa_hisparse_indexer(vllm_config, hisparse_groups)
                 speculative = getattr(vllm_config, "speculative_config", None)
                 if speculative is not None and speculative.method == "dspark":
                     hisparse_groups = select_hisparse_groups_for_dspark(

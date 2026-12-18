@@ -67,6 +67,7 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     as_uint64_transfer_array,
     concat_uint64_chunks,
 )
+from vllm_ascend.models.qwen4_exp.hisparse_indexer import CompactQSAHiSparseIndexerSpec
 
 
 class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
@@ -945,7 +946,26 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 )
                 local_kernel_block_ids, remote_kernel_block_ids = local_ids.tolist(), remote_ids.tolist()
         elif full_attention:
-            if is_dcp_transfer:
+            if isinstance(spec, CompactQSAHiSparseIndexerSpec):
+                # Compact allocator blocks include a second kernel page even
+                # when the imported prefix ends in the first. Pair only the
+                # kernel pages intersecting the external prefix.
+                end_token = min(
+                    local_num_prompt_tokens if include_last_prompt_token else local_num_prompt_tokens - 1,
+                    remote_num_prompt_tokens,
+                )
+                if end_token <= num_computed_tokens:
+                    return []
+                kernel_block_size = local_block_size // local_block_size_scale
+                start_block = num_computed_tokens // kernel_block_size
+                end_block = cdiv(end_token, kernel_block_size)
+                local_kernel_block_ids = self._expand_block_ids(local_full_group_block_ids, local_block_size_scale)
+                remote_kernel_block_ids = self._expand_block_ids(remote_group_block_ids, remote_block_size_scale)
+                if end_block > min(len(local_kernel_block_ids), len(remote_kernel_block_ids)):
+                    raise ValueError("QSA HiSparse indexer block tables do not cover the imported prefix")
+                local_kernel_block_ids = local_kernel_block_ids[start_block:end_block]
+                remote_kernel_block_ids = remote_kernel_block_ids[start_block:end_block]
+            elif is_dcp_transfer:
                 local_kernel_block_size = local_block_size // local_block_size_scale
                 remote_kernel_block_size = remote_block_size // remote_block_size_scale
                 if local_kernel_block_size != remote_kernel_block_size:
@@ -1046,11 +1066,12 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         for rank, (local_ids, remote_ids) in block_ids_by_remote_dcp_rank.items()
                     )
                 return transfer_block_ids
-            local_kernel_block_ids = self._expand_block_ids(local_group_block_ids, local_block_size_scale)
-            remote_kernel_block_ids = self._expand_block_ids(remote_group_block_ids, remote_block_size_scale)
-            kernel_block_size = local_block_size // local_block_size_scale
-            remote_start_block_idx = num_computed_tokens // kernel_block_size
-            remote_kernel_block_ids = remote_kernel_block_ids[remote_start_block_idx:]
+            if not isinstance(spec, CompactQSAHiSparseIndexerSpec):
+                local_kernel_block_ids = self._expand_block_ids(local_group_block_ids, local_block_size_scale)
+                remote_kernel_block_ids = self._expand_block_ids(remote_group_block_ids, remote_block_size_scale)
+                kernel_block_size = local_block_size // local_block_size_scale
+                remote_start_block_idx = num_computed_tokens // kernel_block_size
+                remote_kernel_block_ids = remote_kernel_block_ids[remote_start_block_idx:]
         elif isinstance(spec, MambaSpec):
             local_kernel_block_ids = [local_group_block_ids[-spec.num_speculative_blocks - 1]]
             remote_kernel_block_ids = [remote_group_block_ids[-1]]
