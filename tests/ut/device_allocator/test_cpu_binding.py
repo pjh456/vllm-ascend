@@ -251,6 +251,52 @@ class TestDeviceInfo(unittest.TestCase):
 
         self.assertEqual(device_info.parse_topo_affinity(), {})
 
+    @patch("vllm_ascend.cpu_binding.execute_command")
+    def test_parse_topo_affinity_maps_physical_npu_ids_to_chip_logic_ids(self, mock_execute_command):
+        device_info = object.__new__(DeviceInfo)
+        device_info.npu_map_info = {
+            "4": {"0": "0"},
+            "5": {"0": "1"},
+            "6": {"0": "2"},
+            "7": {"0": "3"},
+        }
+        mock_execute_command.return_value = (
+            "   NPU4       NPU5       NPU6       NPU7       CPU Affinity\n"
+            "NPU4       X          HCCS       HCCS       HCCS       0-23\n"
+            "NPU5       HCCS       X          HCCS       HCCS       0-23\n"
+            "NPU6       HCCS       HCCS       X          HCCS       48-71\n"
+            "NPU7       HCCS       HCCS       HCCS       X          48-71",
+            0,
+        )
+
+        affinity = device_info.parse_topo_affinity()
+
+        self.assertEqual(
+            affinity,
+            {
+                0: list(range(0, 24)),
+                1: list(range(0, 24)),
+                2: list(range(48, 72)),
+                3: list(range(48, 72)),
+            },
+        )
+
+    @patch("vllm_ascend.cpu_binding.execute_command")
+    def test_parse_topo_affinity_shares_board_affinity_across_logical_chips(self, mock_execute_command):
+        device_info = object.__new__(DeviceInfo)
+        device_info.npu_map_info = {"0": {"0": "0", "1": "1"}}
+        mock_execute_command.return_value = ("NPU0 X HCCS 2-3", 0)
+
+        self.assertEqual(device_info.parse_topo_affinity(), {0: [2, 3], 1: [2, 3]})
+
+    @patch("vllm_ascend.cpu_binding.execute_command")
+    def test_parse_topo_affinity_falls_back_to_physical_id_without_mapping(self, mock_execute_command):
+        device_info = object.__new__(DeviceInfo)
+        device_info.npu_map_info = {"0": {"0": "0"}}
+        mock_execute_command.return_value = ("NPU9 X HCCS 2-3", 0)
+
+        self.assertEqual(device_info.parse_topo_affinity(), {9: [2, 3]})
+
     def test_resolve_logic_id_from_npu_only_single_chip_map(self):
         device_info = object.__new__(DeviceInfo)
         device_info.npu_map_info = {"7": {"0": "7"}}
