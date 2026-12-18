@@ -23,6 +23,7 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
@@ -34,6 +35,46 @@ from vllm_ascend.models.qwen4_exp.input_adapter import (
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import (
     AscendMambaHybridModelState,
 )
+
+
+@triton.jit(do_not_specialize=["num_reqs", "num_reqs_padded"])
+def _prepare_ngram_context_kernel(
+    idx_mapping_ptr,
+    num_computed_ptr,
+    all_token_ids_ptr,
+    context_ptr,
+    num_reqs,
+    num_reqs_padded,
+    max_model_len,
+    stride_idx,
+    stride_all,
+    stride_ctx,
+    eos_token_id,
+    NGRAM_LEN: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+) -> None:
+    r = (tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)).to(tl.int64)
+    r_mask = r < num_reqs_padded
+    active = r < num_reqs
+    req_idx = tl.load(idx_mapping_ptr + r * stride_idx, mask=active, other=0).to(tl.int64)
+    ctx_end = tl.load(num_computed_ptr + req_idx, mask=active, other=0).to(tl.int64)
+    c = tl.arange(0, BLOCK_C).to(tl.int64)
+    c_mask = c < NGRAM_LEN
+    pos = ctx_end[:, None] + (c[None, :] - NGRAM_LEN)
+    valid = active[:, None] & (pos >= 0) & (pos < max_model_len)
+    safe_pos = tl.where(valid, pos, 0)
+    tok = tl.load(
+        all_token_ids_ptr + req_idx[:, None] * stride_all + safe_pos,
+        mask=valid & c_mask[None, :],
+        other=eos_token_id,
+    )
+    out = tl.where(valid, tok, eos_token_id)
+    tl.store(
+        context_ptr + r[:, None] * stride_ctx + c[None, :],
+        out,
+        mask=r_mask[:, None] & c_mask[None, :],
+    )
 
 
 class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
@@ -151,11 +192,46 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         return True
 
     def _prepare_ngram_context(self, input_batch, req_states):
-        use_pcp = input_batch.pcp is not None and not getattr(input_batch, "is_dummy", False)
+        is_dummy = getattr(input_batch, "is_dummy", False)
+        use_pcp = getattr(input_batch, "pcp", None) is not None and not is_dummy
         num_reqs = input_batch.num_reqs
+        num_reqs_padded = input_batch.num_reqs_after_padding
+        if (
+            not use_pcp
+            and not is_dummy
+            and HAS_TRITON
+            and self.ngram_context.device.type == "npu"
+            and self.ngram_context_len > 0
+            and num_reqs > 0
+            and num_reqs_padded > 0
+        ):
+            context = self.ngram_context[:num_reqs_padded]
+            idx_mapping = input_batch.idx_mapping
+            num_computed = req_states.num_computed_tokens.gpu
+            all_token_ids = req_states.all_token_ids.gpu
+            block_r = 16
+            block_c = triton.next_power_of_2(self.ngram_context_len)
+            _prepare_ngram_context_kernel[(triton.cdiv(num_reqs_padded, block_r),)](
+                idx_mapping,
+                num_computed,
+                all_token_ids,
+                context,
+                int(num_reqs),
+                int(num_reqs_padded),
+                int(all_token_ids.shape[1]),
+                int(idx_mapping.stride(0)),
+                int(all_token_ids.stride(0)),
+                int(context.stride(0)),
+                int(self.ngram_eos_token_id),
+                NGRAM_LEN=self.ngram_context_len,
+                BLOCK_R=block_r,
+                BLOCK_C=block_c,
+            )
+            return context
+
         context = self.ngram_context
         if use_pcp:
-            context = context[: input_batch.num_reqs_after_padding]
+            context = context[:num_reqs_padded]
         context.fill_(self.ngram_eos_token_id)
         if num_reqs == 0:
             return context
