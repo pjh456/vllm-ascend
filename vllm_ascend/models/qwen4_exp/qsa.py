@@ -57,7 +57,7 @@ from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, Atte
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, KVQuantMode, MLAAttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
@@ -106,7 +106,7 @@ from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_rows import store_qsa_c8_rows
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages, union_restore
 from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import _quant_weight_loader, normalize_mxfp_v_scale
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
-from vllm_ascend.utils import attention_calculation_stream
+from vllm_ascend.utils import attention_calculation_stream, vllm_version_is
 
 from .attention_dispatch import QSARequestPlan, build_qsa_request_plan, dispatch_qsa_attention
 from .c8_formats import (
@@ -119,12 +119,13 @@ from .c8_formats import (
     QSAMXSpec,
     QSAStaticInt8VParameters,
     layer_kv_format,
+    qsa_c8_row_width,
     resolve_qsa_indexer_format,
     resolve_qsa_kv_cache_format,
     uses_qsa_int8_c8_target_layers,
     validate_qsa_format_hardware_support,
 )
-from .cache_config import is_qsa_hisparse_enabled
+from .cache_config import is_qsa_hisparse_enabled, validate_qsa_c8_hisparse_transfer
 from .capabilities import use_qsa_hotpath
 from .gbsa import (
     C8_PROBABILITY_QUANT_SCALE,
@@ -135,6 +136,7 @@ from .gbsa import (
     qsa_int8_c8_attention,
     resolve_qsa_kv_layout,
 )
+from .hisparse_indexer import QSA_INDEXER_PAGE_TOKENS
 from .lightning_indexer import (
     INDEXER_MXFP4_PACKET_BYTES,
     QSAIndexerMetadataProtocol,
@@ -1921,6 +1923,12 @@ class AscendQSACompressedKeyBackend(QSAIndexerBackend):
         return [QSA_INDEXER_KERNEL_BLOCK_SIZE, GBSA_PAGE_SIZE]
 
 
+class CompactHiSparseQSACompressedKeyBackend(QSAIndexerBackend):
+    @staticmethod
+    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
+        return [QSA_INDEXER_PAGE_TOKENS]
+
+
 def _large_indexer_pages_allowed(vllm_config: VllmConfig | None) -> bool:
     """Whether the 512-token LightningIndexerV2 page may be selected.
 
@@ -1941,9 +1949,12 @@ def _large_indexer_pages_allowed(vllm_config: VllmConfig | None) -> bool:
 class AscendQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
     def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
         self.large_indexer_pages = _large_indexer_pages_allowed(vllm_config)
+        self.compact_hisparse = False
         super().__init__(vllm_config=vllm_config, **kwargs)
 
     def get_attn_backend(self) -> type[AttentionBackend]:
+        if self.compact_hisparse:
+            return CompactHiSparseQSACompressedKeyBackend
         block_size = self.cache_config.block_size
         if block_size and block_size % QSA_INDEXER_KERNEL_BLOCK_SIZE == 0 and self.large_indexer_pages:
             return AscendQSACompressedKeyBackend
@@ -2243,8 +2254,12 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             )
         if hisparse and use_pcp:
             raise NotImplementedError("QSA HiSparse requires PCP=1")
-        if hisparse and (use_int8_c8 or indexer_format is QSAIndexerFormat.INT8_DYNAMIC):
-            raise NotImplementedError("QSA HiSparse requires BF16 KV and does not support INT8 C8")
+        if hisparse and kv_format is not QSAKVCacheFormat.BF16:
+            if vllm_version_is("0.34.0"):
+                raise NotImplementedError("QSA C8 HiSparse requires the vLLM Core main-branch KV cache planner")
+            validate_qsa_c8_hisparse_transfer(vllm_config)
+        elif hisparse and indexer_format is QSAIndexerFormat.INT8_DYNAMIC:
+            raise NotImplementedError("QSA HiSparse requires BF16 KV when the main cache is BF16")
         if use_pcp and (use_int8_c8 or indexer_format is QSAIndexerFormat.INT8_DYNAMIC):
             raise NotImplementedError("Qwen4Exp QSA INT8 C8 requires prefill context parallel size 1")
 
@@ -2353,6 +2368,12 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if hisparse:
             from .hisparse import init_qsa_hisparse
 
+            if (
+                kv_format is not QSAKVCacheFormat.BF16
+                and getattr(vllm_config, "speculative_config", None) is None
+                and not vllm_version_is("0.34.0")
+            ):
+                self.indexer.compressed_key_cache.compact_hisparse = True
             init_qsa_hisparse(self, vllm_config)
 
         if (
@@ -2618,6 +2639,10 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         )
 
     def bind_kv_cache(self, kv_cache: QSAKVCache | torch.Tensor) -> None:
+        if self.hisparse_cache is not None:
+            # HiSparse binds its packed rows separately; V scales stay on the layer.
+            self.kv_cache = kv_cache
+            return
         if layer_kv_format(self).is_mx:
             QSAMXFPVScale.bind(self, kv_cache)
             return
@@ -2635,14 +2660,30 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         self.kv_cache = kv_cache
 
     def get_kv_cache_config(self, vllm_config: VllmConfig):
-        if layer_kv_format(self) is not QSAKVCacheFormat.BF16:
-            return FullAttentionManager.layer_config(self.get_kv_cache_spec(vllm_config))
-        config = super().get_kv_cache_config(vllm_config)
+        kv_format = layer_kv_format(self)
         if self.hisparse_cache is None:
-            return config
+            if kv_format is not QSAKVCacheFormat.BF16:
+                return FullAttentionManager.layer_config(self.get_kv_cache_spec(vllm_config))
+            return super().get_kv_cache_config(vllm_config)
 
+        config = super().get_kv_cache_config(vllm_config)
+        spec = config.spec
+        if kv_format is not QSAKVCacheFormat.BF16:
+            # Carry packed codes and scales through Core's existing BF16 row views.
+            # Keep physical KV head count so Core's Host budget uses the right TP geometry.
+            row_bytes = qsa_c8_row_width(kv_format, self.num_kv_heads, self.head_dim)
+            spec = replace(
+                spec,
+                dtype=torch.bfloat16,
+                head_size_v=0,
+                kv_quant_mode=KVQuantMode.NONE,
+                num_head_slots=None,
+                state_content_bytes=row_bytes // self.num_kv_heads,
+                page_size_padded=None,
+                block_stride_alignment=row_bytes,
+            )
         spec = replace(
-            config.spec,
+            spec,
             cache_role=SparseCacheRole.SPARSE,
             topk_buffer_width=self.index_group.logical_topk_indices.shape[1],
             is_index_group_leader=True,

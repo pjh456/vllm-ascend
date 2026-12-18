@@ -234,9 +234,16 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
         kv_cache_spec[layer_name] = spec
         is_hisparse_mla = type(spec) is MLAAttentionSpec and hisparse_enabled
+        # A HiSparse C8 source already describes packed token rows. Core sizes
+        # its Host/Resident/Hot cache separately from the ordinary QSA/GDN slab.
+        opaque_hisparse = (
+            getattr(attn_module, "hisparse_cache", None) is not None
+            and getattr(spec, "state_content_bytes", None) is not None
+        )
         if (
             isinstance(spec, AttentionSpec)
             and not is_hisparse_mla
+            and not opaque_hisparse
             and getattr(attn_module, "align_kv_cache_with_mamba", True)
         ):
             attention_layer_names.append(layer_name)
