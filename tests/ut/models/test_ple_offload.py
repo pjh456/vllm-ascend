@@ -146,6 +146,7 @@ def test_oot_constructs_backend_without_rebinding_upstream(monkeypatch):
 
     def initialize(self, *args, **kwargs):
         torch.nn.Module.__init__(self)
+        self.embedding_dim = 160
         initialized.append(self)
 
     monkeypatch.setattr(Qwen4ExpPLEEmbedding, "__init__", initialize)
@@ -204,6 +205,7 @@ def test_load_scope_retains_successful_and_failed_constructors(monkeypatch):
 
     def initialize(self, fail=False):
         torch.nn.Module.__init__(self)
+        self.embedding_dim = 160
         self._host_table = buffers[int(fail)]
         if fail:
             raise ValueError("later layer failed")
