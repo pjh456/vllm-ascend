@@ -286,6 +286,10 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
             raise
 
     def _register_lookup_warmup(self) -> None:
+        # UT constructs via object.__new__ and has no embedding_dim yet.
+        embedding_dim = getattr(self, "embedding_dim", None)
+        if embedding_dim is None:
+            return
         if self._quantized:
             ple_lookup_quantized.register_ple_lookup_quantized_warmup(
                 self.embedding_dim,
