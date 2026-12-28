@@ -668,8 +668,11 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             num_current_tokens = request.num_computed_tokens
             target_token_len = self.get_running_target_token_len(request, num_new_tokens)
             if request_tracker.token_ids is not None:
-                # Include any prefill tokens skipped by the no-allocation fast path.
-                start = num_current_tokens if is_decoding else len(request_tracker.token_ids)
+                # Start after the IDs already recorded: the no-allocation
+                # prefill fast path can skip tokens, and accepted drafts can
+                # advance num_computed_tokens past the IDs available when we
+                # last built the KV event metadata.
+                start = len(request_tracker.token_ids)
                 request_tracker.token_ids.extend(request.all_token_ids[start:target_token_len])
             request_tracker.token_len = target_token_len
         else:
