@@ -18,26 +18,28 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
 )
 
 _INT8_C8_DECODE_GROUPS = 512
+_INT8_C8_LAYOUT_TILE_GROUPS = 128
+# Below 2^22 pages, fp32 reciprocal division has |q_approx - q_exact| <= 1 for
+# every valid physical ID (page_stride >= 128), so one correction step is exact.
+_FAST_RECIP_MAX_PAGES = 1 << 22
 
 
 @triton.jit(do_not_specialize=["num_queries", "source_rows"])
 def _gather_qsa_int8_c8_pages_kernel(
-    source_ptr,
-    source_scale_bits_ptr,
+    source_i32_ptr,
     row_ids_ptr,
-    keys_ptr,
-    values_ptr,
+    keys_i32_ptr,
+    values_i32_ptr,
     key_scale_bits_ptr,
     num_queries,
     source_rows,
-    source_page_stride,
+    source_page_stride_i32,
     row_ids_stride,
     SOURCE_PAGE_SIZE: tl.constexpr,
     SELECTED_ROWS: tl.constexpr,
     PADDED_ROWS: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
-    ROW_BYTES: tl.constexpr,
-    SCALE_BYTES: tl.constexpr,
+    HEAD_DIM_I32: tl.constexpr,
+    ROW_I32: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
 ):
     row = tl.program_id(0) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
@@ -46,18 +48,18 @@ def _gather_qsa_int8_c8_pages_kernel(
     src = tl.load(row_ids_ptr + query * row_ids_stride + lane, (query < num_queries) & (lane < SELECTED_ROWS), -1)
     # Match the ordinary gather's padding convention. GBSA masks those rows.
     src = tl.maximum(src, 0).to(tl.int64)
-    src_offset = src // SOURCE_PAGE_SIZE * source_page_stride + src % SOURCE_PAGE_SIZE * ROW_BYTES
+    src_offset = src // SOURCE_PAGE_SIZE * source_page_stride_i32 + src % SOURCE_PAGE_SIZE * ROW_I32
     valid = (query < num_queries) & (src < source_rows)
-    scale_bits = tl.load(source_scale_bits_ptr + src_offset // SCALE_BYTES + 2 * HEAD_DIM // SCALE_BYTES, valid, 0)
+    scale_bits = tl.load(source_i32_ptr + src_offset + 2 * HEAD_DIM_I32, valid, 0)
     tl.store(key_scale_bits_ptr + row, scale_bits, valid)
 
-    dim = tl.arange(0, HEAD_DIM)
-    src = src_offset[:, None] + dim[None, :]
-    dst = row[:, None] * HEAD_DIM + dim[None, :]
-    key = tl.load(source_ptr + src, valid[:, None], 0)
-    tl.store(keys_ptr + dst, key, valid[:, None])
-    value = tl.load(source_ptr + src + HEAD_DIM, valid[:, None], 0)
-    tl.store(values_ptr + dst, value, valid[:, None])
+    dim = tl.arange(0, HEAD_DIM_I32)
+    src_kv = src_offset[:, None] + dim[None, :]
+    dst_kv = row.to(tl.int64)[:, None] * HEAD_DIM_I32 + dim[None, :]
+    key = tl.load(source_i32_ptr + src_kv, valid[:, None], 0)
+    tl.store(keys_i32_ptr + dst_kv, key, valid[:, None])
+    value = tl.load(source_i32_ptr + src_kv + HEAD_DIM_I32, valid[:, None], 0)
+    tl.store(values_i32_ptr + dst_kv, value, valid[:, None])
 
 
 def supports_qsa_int8_c8_packed_pages(packed: torch.Tensor, head_dim: int) -> bool:
@@ -105,24 +107,22 @@ def try_gather_qsa_int8_c8_pages(
     keys = packed.new_empty((pages, page_size, 1, head_dim), dtype=torch.int8)
     values = torch.empty_like(keys)
     scales = packed.new_empty((pages, 1, page_size), dtype=torch.float32)
-    block_rows = 8  # Same row tile as the packed HiSparse gather.
+    block_rows = 32
     _gather_qsa_int8_c8_pages_kernel[(triton.cdiv(pages * page_size, block_rows),)](
-        packed.view(torch.int8),
         packed.view(torch.int32),
         row_ids,
-        keys,
-        values,
+        keys.view(torch.int32),
+        values.view(torch.int32),
         scales.view(torch.int32),
         row_ids.shape[0],
         packed.shape[0] * page_size,
-        page_stride,
+        page_stride // INT8_C8_SCALE_BYTES,
         row_ids.stride(0),
         SOURCE_PAGE_SIZE=page_size,
         SELECTED_ROWS=row_ids.shape[1],
         PADDED_ROWS=pages_per_query * page_size,
-        HEAD_DIM=head_dim,
-        ROW_BYTES=row_bytes,
-        SCALE_BYTES=INT8_C8_SCALE_BYTES,
+        HEAD_DIM_I32=head_dim // INT8_C8_SCALE_BYTES,
+        ROW_I32=row_bytes // INT8_C8_SCALE_BYTES,
         BLOCK_ROWS=block_rows,
         multibuffer=False,
     )
@@ -130,11 +130,30 @@ def try_gather_qsa_int8_c8_pages(
 
 
 @triton.jit
-def _qsa_c8_virtual_row(physical, source_pages, page_stride, PAGE_SIZE: tl.constexpr):
+def _qsa_c8_virtual_div(
+    physical, source_pages, page_stride, inv_stride_f32, USE_F32_DIV: tl.constexpr, PAGE_SIZE: tl.constexpr
+):
     safe = tl.maximum(physical, 0)
-    page = safe // page_stride
-    offset = safe % page_stride
-    return tl.where((physical >= 0) & (page < source_pages) & (offset < PAGE_SIZE), page * PAGE_SIZE + offset, -1)
+    if USE_F32_DIV:
+        page = (safe.to(tl.float32) * inv_stride_f32).to(tl.int32)
+        rem = safe - page * page_stride
+        page = tl.where(rem >= page_stride, page + 1, tl.where(rem < 0, page - 1, page))
+        rem = safe - page * page_stride
+        page = tl.where(rem >= page_stride, page + 1, tl.where(rem < 0, page - 1, page))
+        offset = safe - page * page_stride
+    else:
+        page = safe // page_stride
+        offset = safe % page_stride
+    ok = (physical >= 0) & (page < source_pages) & (offset < PAGE_SIZE)
+    return page, offset, ok
+
+
+@triton.jit
+def _qsa_c8_virtual_row(
+    physical, source_pages, page_stride, inv_stride_f32, USE_F32_DIV: tl.constexpr, PAGE_SIZE: tl.constexpr
+):
+    page, offset, ok = _qsa_c8_virtual_div(physical, source_pages, page_stride, inv_stride_f32, USE_F32_DIV, PAGE_SIZE)
+    return tl.where(ok, page * PAGE_SIZE + offset, -1)
 
 
 @triton.jit
@@ -143,7 +162,7 @@ def _qsa_c8_tail_row(offset, first, second, third, tail_count):
     return tl.where((offset >= 0) & (offset < tail_count), value, -1)
 
 
-@triton.jit(do_not_specialize=["source_pages", "page_stride", "physical_stride"])
+@triton.jit(do_not_specialize=["source_pages", "page_stride", "inv_stride_f32", "physical_stride"])
 def _prepare_qsa_int8_c8_decode_layout_kernel(
     physical_ptr,
     virtual_ptr,
@@ -155,60 +174,90 @@ def _prepare_qsa_int8_c8_decode_layout_kernel(
     bounds_ptr,
     source_pages,
     page_stride,
+    inv_stride_f32,
     physical_stride,
+    USE_F32_DIV: tl.constexpr,
     GROUPS: tl.constexpr,
+    TILE_G: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     PRIVATE_PAGES: tl.constexpr,
     TABLE_TILE: tl.constexpr,
 ):
     query = tl.program_id(0)
-    group = tl.arange(0, GROUPS)
+    tg = tl.arange(0, TILE_G)
     lane = tl.arange(0, GROUP_SIZE)
     group_width: tl.constexpr = GROUPS * GROUP_SIZE
     tail_width: tl.constexpr = GROUP_SIZE - 1
     logical_width: tl.constexpr = group_width + tail_width
     compact_width: tl.constexpr = GROUPS + tail_width
     row = physical_ptr + query * physical_stride
-    columns = group[:, None] * GROUP_SIZE + lane[None, :]
-    source = tl.load(row + columns)
-    virtual = _qsa_c8_virtual_row(source, source_pages, page_stride, PAGE_SIZE)
-    valid_group = tl.min((virtual >= 0).to(tl.int32), 1)
-    group_count = tl.sum(valid_group, 0)
-    # Scatter invalid groups behind the valid prefix instead of compacting
-    # the source with a binary search. The 512-group full tile previously
-    # exceeded A2 UB when the search buffers were live alongside the tile.
-    prefix = tl.cumsum(valid_group, 0)
-    dest_group = tl.where(valid_group != 0, prefix - 1, group_count + group - prefix)
+    virtual_row = virtual_ptr + query * logical_width
+    compact_row = compact_ptr + query * compact_width
+    tile_cols = tg[:, None] * GROUP_SIZE + lane[None, :]
 
-    t0 = _qsa_c8_virtual_row(tl.load(row + group_width), source_pages, page_stride, PAGE_SIZE)
-    t1 = _qsa_c8_virtual_row(tl.load(row + group_width + 1), source_pages, page_stride, PAGE_SIZE)
-    t2 = _qsa_c8_virtual_row(tl.load(row + group_width + 2), source_pages, page_stride, PAGE_SIZE)
+    # Process 128-group tiles so full-valid tiles emit contiguous vector stores
+    # (avoiding 2D indirect scatter stores on arch22) and fit comfortably in UB.
+    out_pos = 0
+    for g0 in range(0, GROUPS, TILE_G):
+        source = tl.load(row + g0 * GROUP_SIZE + tile_cols)
+        virtual = _qsa_c8_virtual_row(source, source_pages, page_stride, inv_stride_f32, USE_F32_DIV, PAGE_SIZE)
+        valid_group = tl.min((virtual >= 0).to(tl.int32), 1)
+        tile_valid = tl.sum(valid_group, 0)
+        if tile_valid == TILE_G:
+            tl.store(virtual_row + out_pos * GROUP_SIZE + tile_cols, virtual)
+            tl.store(compact_row + out_pos + tg, out_pos + tg)
+            out_pos += TILE_G
+        elif tile_valid > 0:
+            has_holes = tl.sum(((tg < tile_valid) & (valid_group == 0)).to(tl.int32), 0) > 0
+            if not has_holes:
+                tl.store(virtual_row + out_pos * GROUP_SIZE + tile_cols, virtual, mask=tg[:, None] < tile_valid)
+                tl.store(compact_row + out_pos + tg, out_pos + tg, mask=tg < tile_valid)
+            else:
+                prefix = tl.cumsum(valid_group, 0)
+                dest = out_pos + prefix - 1
+                tl.store(
+                    virtual_row + dest[:, None] * GROUP_SIZE + lane[None, :],
+                    virtual,
+                    mask=valid_group[:, None] != 0,
+                )
+                tl.store(compact_row + dest, dest, mask=valid_group != 0)
+            out_pos += tile_valid
+
+    group_count = out_pos
+    t0 = _qsa_c8_virtual_row(
+        tl.load(row + group_width), source_pages, page_stride, inv_stride_f32, USE_F32_DIV, PAGE_SIZE
+    )
+    t1 = _qsa_c8_virtual_row(
+        tl.load(row + group_width + 1), source_pages, page_stride, inv_stride_f32, USE_F32_DIV, PAGE_SIZE
+    )
+    t2 = _qsa_c8_virtual_row(
+        tl.load(row + group_width + 2), source_pages, page_stride, inv_stride_f32, USE_F32_DIV, PAGE_SIZE
+    )
     v0, v1, v2 = t0 >= 0, t1 >= 0, t2 >= 0
     tail_count = v0.to(tl.int32) + v1.to(tl.int32) + v2.to(tl.int32)
     first = tl.where(v0, t0, tl.where(v1, t1, t2))
     second = tl.where(v0 & v1, t1, t2)
     tail_start = group_count * GROUP_SIZE
     tail_values = _qsa_c8_tail_row(lane, first, second, t2, tail_count)
-    # The three residual lanes attach to the first invalid group slot, or to
-    # the final three columns when every group is valid.
-    first_invalid = (valid_group == 0) & (group == prefix)
-    rows = tl.where(
-        valid_group[:, None] != 0,
-        virtual,
-        tl.where(first_invalid[:, None], tail_values[None, :], -1),
-    )
-    virtual_row = virtual_ptr + query * logical_width
-    tl.store(virtual_row + dest_group[:, None] * GROUP_SIZE + lane[None, :], rows)
-    tl.store(
-        virtual_row + group_width + lane,
-        tl.where(group_count == GROUPS, tail_values, -1),
-        lane < tail_width,
-    )
 
-    compact_row = compact_ptr + query * compact_width
-    tl.store(compact_row + dest_group, tl.where(valid_group != 0, dest_group, -1))
-    tl.store(compact_row + GROUPS + lane, tl.where(lane < tail_count, tail_start + lane, -1), lane < tail_width)
+    # Fill invalid suffix [group_count .. GROUPS) in compact and virtual, and
+    # attach residual tail tokens immediately after the last valid group.
+    if group_count < GROUPS:
+        neg_g = tl.full((TILE_G,), -1, dtype=tl.int32)
+        neg_v = tl.full((TILE_G, GROUP_SIZE), -1, dtype=tl.int32)
+        for g0 in range(0, GROUPS, TILE_G):
+            if g0 + TILE_G > group_count:
+                g_idx = g0 + tg
+                inv_mask = g_idx >= group_count
+                tl.store(compact_row + g_idx, neg_g, mask=inv_mask)
+                tl.store(virtual_row + g0 * GROUP_SIZE + tile_cols, neg_v, mask=inv_mask[:, None])
+        tl.store(virtual_row + tail_start + lane, tail_values, mask=lane < GROUP_SIZE)
+        tl.store(virtual_row + group_width + lane, -1, mask=lane < tail_width)
+    else:
+        tl.store(virtual_row + group_width + lane, tail_values, mask=lane < tail_width)
+
+    tl.store(compact_row + GROUPS + lane, tl.where(lane < tail_count, tail_start + lane, -1), mask=lane < tail_width)
     length = tail_start + tail_count
     tl.store(lengths_ptr + query, length)
     tl.store(positions_ptr + query, length - 1)
@@ -217,7 +266,7 @@ def _prepare_qsa_int8_c8_decode_layout_kernel(
     if query == 0:
         tl.store(bounds_ptr + tl.num_programs(0), tl.num_programs(0).to(tl.int64))
     page = tl.arange(0, TABLE_TILE)
-    tl.store(table_ptr + query * PRIVATE_PAGES + page, query * PRIVATE_PAGES + page, page < PRIVATE_PAGES)
+    tl.store(table_ptr + query * PRIVATE_PAGES + page, query * PRIVATE_PAGES + page, mask=page < PRIVATE_PAGES)
 
 
 def supports_qsa_int8_c8_decode_layout(
@@ -263,6 +312,7 @@ def try_prepare_qsa_int8_c8_decode_layout(
     request_ids = physical.new_empty((queries,))
     positions = physical.new_empty((queries,))
     bounds = physical.new_empty((queries + 1,), dtype=torch.int64)
+    use_f32_div = source_pages < _FAST_RECIP_MAX_PAGES
     _prepare_qsa_int8_c8_decode_layout_kernel[(queries,)](
         physical,
         virtual,
@@ -274,8 +324,11 @@ def try_prepare_qsa_int8_c8_decode_layout(
         bounds,
         source_pages,
         page_stride,
+        1.0 / float(page_stride),
         physical.stride(0),
+        USE_F32_DIV=use_f32_div,
         GROUPS=groups,
+        TILE_G=_INT8_C8_LAYOUT_TILE_GROUPS,
         GROUP_SIZE=group_size,
         PAGE_SIZE=page_tokens,
         PRIVATE_PAGES=pages_per_query,
@@ -285,9 +338,294 @@ def try_prepare_qsa_int8_c8_decode_layout(
     return virtual, compact, table, request_ids, positions, bounds
 
 
+@triton.jit(
+    do_not_specialize=["source_pages", "page_stride", "inv_stride_f32", "physical_stride", "source_page_stride_i32"]
+)
+def _fused_qsa_int8_c8_stage1_kernel(
+    source_i32_ptr,
+    physical_ptr,
+    keys_i32_ptr,
+    values_i32_ptr,
+    scales_i32_ptr,
+    sparse_idx_ptr,
+    block_valid_ptr,
+    source_pages,
+    page_stride,
+    inv_stride_f32,
+    physical_stride,
+    source_page_stride_i32,
+    USE_F32_DIV: tl.constexpr,
+    GROUPS: tl.constexpr,
+    BLOCK_GROUPS: tl.constexpr,
+    NUM_BLOCKS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    PADDED_ROWS: tl.constexpr,
+    HEAD_DIM_I32: tl.constexpr,
+    ROW_I32: tl.constexpr,
+):
+    """Multi-core optimistic pass: map physical IDs, write identity sparse_idx, and gather K/V/scale."""
+    pid = tl.program_id(0)
+    query = pid // NUM_BLOCKS
+    blk = pid % NUM_BLOCKS
+    g0 = blk * BLOCK_GROUPS
+    BLOCK_ROWS: tl.constexpr = BLOCK_GROUPS * GROUP_SIZE
+    r = tl.arange(0, BLOCK_ROWS)
+    row_id = g0 * GROUP_SIZE + r
+
+    phys = tl.load(physical_ptr + query * physical_stride + row_id)
+    page, offset, ok = _qsa_c8_virtual_div(phys, source_pages, page_stride, inv_stride_f32, USE_F32_DIV, PAGE_SIZE)
+    tl.store(block_valid_ptr + query * NUM_BLOCKS + blk, tl.sum(ok.to(tl.int32), 0))
+
+    tg = tl.arange(0, BLOCK_GROUPS)
+    tl.store(sparse_idx_ptr + query * GROUPS + g0 + tg, g0 + tg)
+
+    safe_page = tl.where(ok, page, 0).to(tl.int64)
+    safe_off = tl.where(ok, offset, 0).to(tl.int64)
+    src_offset = safe_page * source_page_stride_i32 + safe_off * ROW_I32
+    dst_row = query.to(tl.int64) * PADDED_ROWS + row_id.to(tl.int64)
+
+    scale_bits = tl.load(source_i32_ptr + src_offset + 2 * HEAD_DIM_I32, mask=ok, other=0)
+    tl.store(scales_i32_ptr + dst_row, scale_bits)
+
+    dim = tl.arange(0, HEAD_DIM_I32)
+    src_kv = src_offset[:, None] + dim[None, :]
+    dst_kv = dst_row[:, None] * HEAD_DIM_I32 + dim[None, :]
+    tl.store(keys_i32_ptr + dst_kv, tl.load(source_i32_ptr + src_kv, mask=ok[:, None], other=0))
+    tl.store(values_i32_ptr + dst_kv, tl.load(source_i32_ptr + src_kv + HEAD_DIM_I32, mask=ok[:, None], other=0))
+
+
+@triton.jit(
+    do_not_specialize=["source_pages", "page_stride", "inv_stride_f32", "physical_stride", "source_page_stride_i32"]
+)
+def _fused_qsa_int8_c8_stage2_kernel(
+    source_i32_ptr,
+    physical_ptr,
+    keys_i32_ptr,
+    values_i32_ptr,
+    scales_i32_ptr,
+    sparse_idx_ptr,
+    sparse_count_ptr,
+    lengths_ptr,
+    used_q_ptr,
+    block_valid_ptr,
+    source_pages,
+    page_stride,
+    inv_stride_f32,
+    physical_stride,
+    source_page_stride_i32,
+    USE_F32_DIV: tl.constexpr,
+    GROUPS: tl.constexpr,
+    TILE_G: tl.constexpr,
+    NUM_BLOCKS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    PADDED_ROWS: tl.constexpr,
+    HEAD_DIM_I32: tl.constexpr,
+    ROW_I32: tl.constexpr,
+):
+    """Gather residual tail rows and, only if any group was invalid, compact valid groups in place."""
+    query = tl.program_id(0)
+    b = tl.arange(0, NUM_BLOCKS)
+    total_ok = tl.sum(tl.load(block_valid_ptr + query * NUM_BLOCKS + b), 0)
+    group_width: tl.constexpr = GROUPS * GROUP_SIZE
+    tail_width: tl.constexpr = GROUP_SIZE - 1
+    row = physical_ptr + query * physical_stride
+    lane = tl.arange(0, GROUP_SIZE)
+    dim = tl.arange(0, HEAD_DIM_I32)
+    dst_base = query.to(tl.int64) * PADDED_ROWS
+
+    tail_phys = tl.load(row + group_width + lane, mask=lane < tail_width, other=-1)
+    tp, to, tok = _qsa_c8_virtual_div(tail_phys, source_pages, page_stride, inv_stride_f32, USE_F32_DIV, PAGE_SIZE)
+    tail_virt = tl.where(tok, tp * PAGE_SIZE + to, -1)
+    t0 = tl.sum(tl.where(lane == 0, tail_virt, 0), 0)
+    t1 = tl.sum(tl.where(lane == 1, tail_virt, 0), 0)
+    t2 = tl.sum(tl.where(lane == 2, tail_virt, 0), 0)
+    v0, v1, v2 = t0 >= 0, t1 >= 0, t2 >= 0
+    tail_count = v0.to(tl.int32) + v1.to(tl.int32) + v2.to(tl.int32)
+    first = tl.where(v0, t0, tl.where(v1, t1, t2))
+    second = tl.where(v0 & v1, t1, t2)
+    c_tail = tl.where(lane == 0, first, tl.where(lane == 1, second, t2))
+    t_ok = lane < tail_count
+
+    if total_ok == group_width:
+        out_g = GROUPS
+    else:
+        out_g = 0
+        for g in range(0, GROUPS):
+            phys = tl.load(row + g * GROUP_SIZE + lane)
+            gp, go, gok = _qsa_c8_virtual_div(phys, source_pages, page_stride, inv_stride_f32, USE_F32_DIV, PAGE_SIZE)
+            if tl.min(gok.to(tl.int32), 0) != 0:
+                if out_g != g:
+                    src_off = gp.to(tl.int64) * source_page_stride_i32 + go.to(tl.int64) * ROW_I32
+                    dst_r = dst_base + out_g * GROUP_SIZE + lane.to(tl.int64)
+                    tl.store(scales_i32_ptr + dst_r, tl.load(source_i32_ptr + src_off + 2 * HEAD_DIM_I32))
+                    tl.store(
+                        keys_i32_ptr + dst_r[:, None] * HEAD_DIM_I32 + dim[None, :],
+                        tl.load(source_i32_ptr + src_off[:, None] + dim[None, :]),
+                    )
+                    tl.store(
+                        values_i32_ptr + dst_r[:, None] * HEAD_DIM_I32 + dim[None, :],
+                        tl.load(source_i32_ptr + src_off[:, None] + HEAD_DIM_I32 + dim[None, :]),
+                    )
+                out_g += 1
+        tg = tl.arange(0, TILE_G)
+        neg_g = tl.full((TILE_G,), -1, dtype=tl.int32)
+        sp_row = sparse_idx_ptr + query * GROUPS
+        for g0 in range(0, GROUPS, TILE_G):
+            if g0 + TILE_G > out_g:
+                g_idx = g0 + tg
+                tl.store(sp_row + g_idx, neg_g, mask=g_idx >= out_g)
+
+    tail_start = out_g * GROUP_SIZE
+    safe_v = tl.where(t_ok, c_tail, 0).to(tl.int64)
+    src_off = (safe_v // PAGE_SIZE) * source_page_stride_i32 + (safe_v % PAGE_SIZE) * ROW_I32
+    dst_r = dst_base + tail_start + lane.to(tl.int64)
+    tl.store(
+        scales_i32_ptr + dst_r,
+        tl.load(source_i32_ptr + src_off + 2 * HEAD_DIM_I32, mask=t_ok, other=0),
+        mask=t_ok,
+    )
+    tl.store(
+        keys_i32_ptr + dst_r[:, None] * HEAD_DIM_I32 + dim[None, :],
+        tl.load(source_i32_ptr + src_off[:, None] + dim[None, :], mask=t_ok[:, None], other=0),
+        mask=t_ok[:, None],
+    )
+    tl.store(
+        values_i32_ptr + dst_r[:, None] * HEAD_DIM_I32 + dim[None, :],
+        tl.load(source_i32_ptr + src_off[:, None] + HEAD_DIM_I32 + dim[None, :], mask=t_ok[:, None], other=0),
+        mask=t_ok[:, None],
+    )
+
+    length = tail_start + tail_count
+    tl.store(sparse_count_ptr + query, out_g)
+    tl.store(lengths_ptr + query, length)
+    tl.store(used_q_ptr + query, tl.where(length > 0, 1, 0))
+
+
+_FUSED_PRIVATE_META_CACHE: dict[tuple[torch.device, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _fused_private_meta(device: torch.device, queries: int, pages_per_query: int) -> tuple[torch.Tensor, torch.Tensor]:
+    key = (device, queries, pages_per_query)
+    cached = _FUSED_PRIVATE_META_CACHE.get(key)
+    if cached is not None:
+        return cached
+    table = torch.arange(queries * pages_per_query, dtype=torch.int32, device=device).view(queries, pages_per_query)
+    cu_q = torch.arange(queries + 1, dtype=torch.int64, device=device)
+    if not (device.type == "npu" and torch.npu.is_current_stream_capturing()):
+        _FUSED_PRIVATE_META_CACHE[key] = (table, cu_q)
+    return table, cu_q
+
+
+def try_fused_qsa_int8_c8_decode_gather(
+    packed: torch.Tensor,
+    physical: torch.Tensor,
+    lengths: torch.Tensor,
+    page_stride_rows: int,
+    head_dim: int,
+) -> (
+    tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]
+    | None
+):
+    """Fuse INT8 C8 layout resolution, page gather, and GBSA sparse-index prep."""
+    groups = _INT8_C8_DECODE_GROUPS
+    page_size = GBSA_PAGE_SIZE
+    source_pages = packed.shape[0]
+    if (
+        not supports_qsa_int8_c8_packed_pages(packed, head_dim)
+        or not supports_qsa_int8_c8_decode_layout(physical, source_pages, page_size, page_stride_rows)
+        or physical.device != packed.device
+        or lengths.shape != (physical.shape[0],)
+        or lengths.stride(0) != 1
+        or lengths.dtype != torch.int32
+        or lengths.device != physical.device
+    ):
+        return None
+
+    queries = physical.shape[0]
+    pages_per_query = triton.cdiv(physical.shape[1], page_size)
+    padded_rows = pages_per_query * page_size
+    row_bytes = packed.shape[-1] * packed.element_size()
+    src_page_stride_i32 = packed.stride(0) * packed.element_size() // INT8_C8_SCALE_BYTES
+    block_groups = 16 if queries <= 2 else 32
+    num_blocks = groups // block_groups
+
+    keys = packed.new_empty((queries * pages_per_query, page_size, 1, head_dim), dtype=torch.int8)
+    values = torch.empty_like(keys)
+    scales = packed.new_empty((queries * pages_per_query, 1, page_size), dtype=torch.float32)
+    sparse_idx = physical.new_empty((1, queries, groups))
+    sparse_count = physical.new_empty((1, queries))
+    used_q = physical.new_empty((queries,))
+    block_valid = physical.new_empty((queries, num_blocks))
+    table, cu_q = _fused_private_meta(physical.device, queries, pages_per_query)
+
+    use_f32_div = source_pages < _FAST_RECIP_MAX_PAGES
+    _fused_qsa_int8_c8_stage1_kernel[(queries * num_blocks,)](
+        packed.view(torch.int32),
+        physical,
+        keys.view(torch.int32),
+        values.view(torch.int32),
+        scales.view(torch.int32),
+        sparse_idx,
+        block_valid,
+        source_pages,
+        page_stride_rows,
+        1.0 / float(page_stride_rows),
+        physical.stride(0),
+        src_page_stride_i32,
+        USE_F32_DIV=use_f32_div,
+        GROUPS=groups,
+        BLOCK_GROUPS=block_groups,
+        NUM_BLOCKS=num_blocks,
+        GROUP_SIZE=GBSA_COMPRESS_RATIO,
+        PAGE_SIZE=page_size,
+        PADDED_ROWS=padded_rows,
+        HEAD_DIM_I32=head_dim // INT8_C8_SCALE_BYTES,
+        ROW_I32=row_bytes // INT8_C8_SCALE_BYTES,
+    )
+    _fused_qsa_int8_c8_stage2_kernel[(queries,)](
+        packed.view(torch.int32),
+        physical,
+        keys.view(torch.int32),
+        values.view(torch.int32),
+        scales.view(torch.int32),
+        sparse_idx,
+        sparse_count,
+        lengths,
+        used_q,
+        block_valid,
+        source_pages,
+        page_stride_rows,
+        1.0 / float(page_stride_rows),
+        physical.stride(0),
+        src_page_stride_i32,
+        USE_F32_DIV=use_f32_div,
+        GROUPS=groups,
+        TILE_G=_INT8_C8_LAYOUT_TILE_GROUPS,
+        NUM_BLOCKS=num_blocks,
+        GROUP_SIZE=GBSA_COMPRESS_RATIO,
+        PAGE_SIZE=page_size,
+        PADDED_ROWS=padded_rows,
+        HEAD_DIM_I32=head_dim // INT8_C8_SCALE_BYTES,
+        ROW_I32=row_bytes // INT8_C8_SCALE_BYTES,
+    )
+    return keys, values, scales, sparse_idx, sparse_count, used_q, table, cu_q
+
+
 __all__ = [
     "supports_qsa_int8_c8_decode_layout",
     "supports_qsa_int8_c8_packed_pages",
+    "try_fused_qsa_int8_c8_decode_gather",
     "try_gather_qsa_int8_c8_pages",
     "try_prepare_qsa_int8_c8_decode_layout",
 ]
