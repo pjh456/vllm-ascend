@@ -10,6 +10,7 @@ omitted because triton-ascend launches on an NPU stream instead.
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -23,6 +24,7 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.ops.triton.qwen4_exp import hc_prefill
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, is_internal_npu_format
 
+_HC_COMBINE_BLOCK_SIZE = 512
 _HC_COMBINE_FINAL_BLOCK_SIZE = 1024
 
 
@@ -91,7 +93,6 @@ def _grouped_gemma_rmsnorm(
     weight_numel = int(weight.numel())
     if weight_numel not in (group_dim, dim):
         raise ValueError(f"expected {group_dim} or {dim} norm weights, got {weight_numel}")
-    block_size = triton.next_power_of_2(group_dim)
     output = x.new_empty(x.shape)
     if rows:
         _grouped_gemma_rmsnorm_kernel[(rows * num_groups,)](
@@ -100,11 +101,12 @@ def _grouped_gemma_rmsnorm(
             output,
             x.stride(0),
             output.stride(0),
-            GROUP_DIM=group_dim,
-            BLOCK_SIZE=block_size,
-            NUM_GROUPS=num_groups,
-            WEIGHT_SHARED=weight_numel == group_dim,
-            EPS=eps,
+            **grouped_gemma_rmsnorm_config(
+                dim,
+                num_groups,
+                weight_numel == group_dim,
+                eps,
+            ),
         )
     return output
 
@@ -144,7 +146,6 @@ def _hc_silu(x: torch.Tensor, hc_count: int) -> torch.Tensor:
         raise ValueError("HC stream count must be positive")
     rows, dim = x.shape
     dim = int(dim)
-    block_size = triton.next_power_of_2(dim)
     output = x.new_empty(x.shape)
     if rows:
         _hc_silu_kernel[(rows,)](
@@ -152,9 +153,7 @@ def _hc_silu(x: torch.Tensor, hc_count: int) -> torch.Tensor:
             output,
             x.stride(0),
             output.stride(0),
-            DIM=dim,
-            BLOCK_SIZE=block_size,
-            HC_COUNT=hc_count,
+            **hc_silu_config(dim, hc_count),
         )
     return output
 
@@ -205,9 +204,7 @@ def _hc_down_silu_inject(down: torch.Tensor, lowrank: int, hc_count: int) -> tup
             injection,
             down.stride(0),
             down.stride(1),
-            lowrank,
-            hc_count,
-            triton.next_power_of_2(lowrank + hc_count),
+            **hc_down_silu_inject_config(lowrank, hc_count),
             num_warps=1,
         )
     return activated, injection
@@ -357,11 +354,7 @@ def _hc_gate_mix(
             x.stride(0),
             gate.stride(0),
             output.stride(0),
-            GROUP_DIM=group_dim,
-            HC_COUNT=hc_count,
-            ROWS_PER_BLOCK=_HC_GATE_MIX_ROWS_PER_BLOCK,
-            BLOCK_SIZE=block_size,
-            WIDE_OFFSETS=wide_offsets,
+            **hc_gate_mix_row_block_config(dim, hc_count, wide_offsets),
         )
     elif rows:
         _hc_gate_mix_kernel[(rows, triton.cdiv(group_dim, block_size))](
@@ -371,9 +364,7 @@ def _hc_gate_mix(
             x.stride(0),
             gate.stride(0),
             output.stride(0),
-            GROUP_DIM=group_dim,
-            HC_COUNT=hc_count,
-            BLOCK_SIZE=block_size,
+            **hc_gate_mix_config(dim, hc_count),
         )
     return output
 
@@ -454,7 +445,7 @@ def _hc_combine(
     hc_count = int(hc_count)
     rows, group_dim = _validate_combine_inputs(residual, block_output, injection_logits, hc_count)
     output = residual.new_empty(residual.shape)
-    block_size = 512
+    block_size = _HC_COMBINE_BLOCK_SIZE
     if rows:
         injection_ptr = residual if injection_logits is None else injection_logits
         injection_stride = 0 if injection_logits is None else injection_logits.stride(0)
@@ -467,10 +458,12 @@ def _hc_combine(
             block_output.stride(0),
             injection_stride,
             output.stride(0),
-            GROUP_DIM=group_dim,
-            HC_COUNT=hc_count,
-            HAS_INJECTION=injection_logits is not None,
-            BLOCK_SIZE=block_size,
+            **hc_combine_config(
+                residual.shape[1],
+                hc_count,
+                injection_logits is not None,
+                block_size,
+            ),
         )
     return output
 
@@ -628,8 +621,6 @@ def _hc_combine_final_rowpair(
         return residual.new_empty(residual.shape)
     output = residual.new_empty(residual.shape)
     if rows:
-        full = 1 << (group_dim.bit_length() - 1)
-        remainder = group_dim - full
         _hc_combine_final_rowpair_kernel[(triton.cdiv(rows, 2),)](
             residual,
             block_output,
@@ -640,11 +631,11 @@ def _hc_combine_final_rowpair(
             block_output.stride(0),
             0 if injection is None else injection.stride(0),
             output.stride(0),
-            GROUP_DIM=group_dim,
-            HC_COUNT=hc_count,
-            HAS_INJECTION=injection is not None,
-            FULL_BLOCK=full,
-            TAIL_BLOCK=triton.next_power_of_2(remainder) if remainder else 0,
+            **hc_combine_final_rowpair_config(
+                residual.shape[1],
+                hc_count,
+                injection is not None,
+            ),
             enable_fp_fusion=False,
         )
     return output
@@ -806,10 +797,12 @@ def _hc_combine_final(
             0 if injection is None else injection.stride(0),
             output.stride(0),
             block_rows,
-            GROUP_DIM=group_dim,
-            HC_COUNT=hc_count,
-            HAS_INJECTION=injection is not None,
-            BLOCK_SIZE=_HC_COMBINE_FINAL_BLOCK_SIZE,
+            **hc_combine_config(
+                residual.shape[1],
+                hc_count,
+                injection is not None,
+                _HC_COMBINE_FINAL_BLOCK_SIZE,
+            ),
         )
     return output
 
@@ -1242,8 +1235,6 @@ def _hc_combine_norm_impl(
         and hc_count <= _HC_UNROLLED_MAX_CHANNELS
         and group_dim <= _HC_UNROLLED_MAX_GROUP_DIM
     ):
-        full = 1 << (group_dim.bit_length() - 1)
-        remainder = group_dim - full
         stream_blocks = triton.cdiv(hc_count, streams_per_program)
         _hc_combine_final_norm_segmented_kernel[(rows * stream_blocks,)](
             residual,
@@ -1257,16 +1248,15 @@ def _hc_combine_norm_impl(
             0 if injection is None else injection.stride(0),
             combined.stride(0),
             normalized.stride(0),
-            GROUP_DIM=group_dim,
-            HC_COUNT=hc_count,
-            HAS_INJECTION=injection is not None,
-            WEIGHT_SHARED=norm_weight_numel == group_dim,
-            FULL_BLOCK=full,
-            TAIL_BLOCK=triton.next_power_of_2(remainder) if remainder else 0,
-            STREAMS_PER_PROGRAM=streams_per_program,
-            STREAM_BLOCKS=stream_blocks,
-            WIDE_OFFSETS=wide_offsets,
-            EPS=eps,
+            **hc_combine_final_norm_segmented_config(
+                residual.shape[1],
+                hc_count,
+                injection is not None,
+                norm_weight_numel == group_dim,
+                eps,
+                streams_per_program,
+                wide_offsets,
+            ),
             enable_fp_fusion=False,
         )
     elif rows and group_dim:
@@ -1284,15 +1274,16 @@ def _hc_combine_norm_impl(
             0 if injection is None else injection.stride(0),
             combined.stride(0),
             normalized.stride(0),
-            GROUP_DIM=group_dim,
-            HC_COUNT=hc_count,
-            HAS_INJECTION=injection is not None,
-            WEIGHT_SHARED=norm_weight_numel == group_dim,
-            BLOCK_SIZE=triton.next_power_of_2(group_dim),
-            EPS=eps,
-            FINAL_INJECTION=final_injection,
-            STREAMS_PER_PROGRAM=streams,
-            WIDE_OFFSETS=wide_offsets,
+            **hc_combine_norm_config(
+                residual.shape[1],
+                hc_count,
+                injection is not None,
+                norm_weight_numel == group_dim,
+                eps,
+                streams,
+                wide_offsets,
+                final_injection,
+            ),
             **launch_options,
         )
     return combined, normalized
@@ -1537,3 +1528,148 @@ __all__ = [
     "hc_gate_mix",
     "hc_silu",
 ]
+
+
+# ---------------------------------------------------------------------------
+# Shared launch configuration.
+#
+# The JIT warmup builder has to name the exact constexpr specialization the
+# runtime launch asks for. These helpers are the single source of truth for
+# that computation: the launchers below call them, so the compiled variant and
+# the production launch cannot drift apart.
+#
+# They live at the end of the module so the file keeps the kernel/launcher
+# order of the upstream implementation.
+# ---------------------------------------------------------------------------
+
+
+def grouped_gemma_rmsnorm_config(
+    dim: int,
+    num_groups: int,
+    weight_shared: bool,
+    eps: float,
+) -> dict[str, Any]:
+    """Constexpr configuration of the grouped Gemma RMSNorm kernel.
+
+    The runtime launcher and the JIT warmup builder share this function, so
+    the compiled variant always matches the production launch.
+    """
+    group_dim = dim // num_groups
+    return {
+        "GROUP_DIM": group_dim,
+        "BLOCK_SIZE": triton.next_power_of_2(group_dim),
+        "NUM_GROUPS": num_groups,
+        "WEIGHT_SHARED": weight_shared,
+        "EPS": eps,
+    }
+
+
+def hc_silu_config(dim: int, hc_count: int) -> dict[str, Any]:
+    """Constexpr configuration of the HyperConnection SiLU kernel."""
+    return {
+        "DIM": dim,
+        "BLOCK_SIZE": triton.next_power_of_2(dim),
+        "HC_COUNT": hc_count,
+    }
+
+
+def hc_down_silu_inject_config(lowrank: int, hc_count: int) -> dict[str, Any]:
+    """Constexpr configuration of the merged down+inject activation kernel."""
+    return {
+        "LOWRANK": lowrank,
+        "HC_COUNT": hc_count,
+        "BLOCK_SIZE": triton.next_power_of_2(lowrank + hc_count),
+    }
+
+
+def hc_gate_mix_config(dim: int, hc_count: int) -> dict[str, Any]:
+    """Constexpr configuration of the HyperConnection gate mix kernel."""
+    return {
+        "GROUP_DIM": dim // hc_count,
+        "HC_COUNT": hc_count,
+        "BLOCK_SIZE": _HC_GATE_MIX_BLOCK_SIZE,
+    }
+
+
+def hc_gate_mix_row_block_config(dim: int, hc_count: int, wide_offsets: bool) -> dict[str, Any]:
+    """Constexpr configuration of the row-blocked HyperConnection gate mix."""
+    config = hc_gate_mix_config(dim, hc_count)
+    config["ROWS_PER_BLOCK"] = _HC_GATE_MIX_ROWS_PER_BLOCK
+    config["WIDE_OFFSETS"] = wide_offsets
+    return config
+
+
+def hc_combine_config(dim: int, hc_count: int, has_injection: bool, block_size: int) -> dict[str, Any]:
+    """Constexpr configuration of the HyperConnection combine kernels."""
+    return {
+        "GROUP_DIM": dim // hc_count,
+        "HC_COUNT": hc_count,
+        "HAS_INJECTION": has_injection,
+        "BLOCK_SIZE": block_size,
+    }
+
+
+def hc_combine_final_rowpair_config(dim: int, hc_count: int, has_injection: bool) -> dict[str, Any]:
+    """Constexpr configuration of the row-pair final combine kernel."""
+    group_dim = dim // hc_count
+    full = 1 << (group_dim.bit_length() - 1)
+    remainder = group_dim - full
+    return {
+        "GROUP_DIM": group_dim,
+        "HC_COUNT": hc_count,
+        "HAS_INJECTION": has_injection,
+        "FULL_BLOCK": full,
+        "TAIL_BLOCK": triton.next_power_of_2(remainder) if remainder else 0,
+    }
+
+
+def hc_combine_norm_config(
+    dim: int,
+    hc_count: int,
+    has_injection: bool,
+    weight_shared: bool,
+    eps: float,
+    streams_per_program: int,
+    wide_offsets: bool,
+    final_injection: bool,
+) -> dict[str, Any]:
+    """Constexpr configuration of the combined HyperConnection norm kernel."""
+    group_dim = dim // hc_count
+    return {
+        "GROUP_DIM": group_dim,
+        "HC_COUNT": hc_count,
+        "HAS_INJECTION": has_injection,
+        "WEIGHT_SHARED": weight_shared,
+        "BLOCK_SIZE": triton.next_power_of_2(group_dim),
+        "EPS": eps,
+        "FINAL_INJECTION": final_injection,
+        "STREAMS_PER_PROGRAM": streams_per_program,
+        "WIDE_OFFSETS": wide_offsets,
+    }
+
+
+def hc_combine_final_norm_segmented_config(
+    dim: int,
+    hc_count: int,
+    has_injection: bool,
+    weight_shared: bool,
+    eps: float,
+    streams_per_program: int,
+    wide_offsets: bool,
+) -> dict[str, Any]:
+    """Constexpr configuration of the segmented final combine+norm kernel."""
+    group_dim = dim // hc_count
+    full = 1 << (group_dim.bit_length() - 1)
+    remainder = group_dim - full
+    return {
+        "GROUP_DIM": group_dim,
+        "HC_COUNT": hc_count,
+        "HAS_INJECTION": has_injection,
+        "WEIGHT_SHARED": weight_shared,
+        "FULL_BLOCK": full,
+        "TAIL_BLOCK": triton.next_power_of_2(remainder) if remainder else 0,
+        "STREAMS_PER_PROGRAM": streams_per_program,
+        "STREAM_BLOCKS": triton.cdiv(hc_count, streams_per_program),
+        "WIDE_OFFSETS": wide_offsets,
+        "EPS": eps,
+    }
