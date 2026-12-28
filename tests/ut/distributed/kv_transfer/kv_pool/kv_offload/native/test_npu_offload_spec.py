@@ -83,6 +83,7 @@ def test_npu_worker_routes_expedited_load_and_lifecycle_methods() -> None:
     worker._expedited_load_handler = FakeHandler("expedited", ["e1"])  # type: ignore[assignment]
     worker._mmap_region = None
     worker._pinned_tensors = []
+    worker._pinned_slabs = []
     worker._pinned_registration = None
 
     assert worker.submit_load(2, "cpu", "npu", expedited=False)
@@ -250,6 +251,7 @@ def test_npu_worker_releases_handlers_before_mmap() -> None:
     worker._load_handler = FakeHandler("load")  # type: ignore[assignment]
     worker._mmap_region = FakeRegion()
     worker._pinned_tensors = []
+    worker._pinned_slabs = []
     worker._pinned_registration = None
 
     worker.shutdown()
@@ -396,6 +398,7 @@ def test_cpu_spec_uses_v027_blocks_per_chunk(
     spec = npu_mod.NPUOffloadingSpec.__new__(npu_mod.NPUOffloadingSpec)
     spec.blocks_per_chunk = 4
     spec.num_chunks = 17
+    spec.extra_config = {}
 
     spec.create_worker(object())
 

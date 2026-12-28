@@ -72,7 +72,7 @@ class _NPUWorkerMixin:
 class NPUOffloadingSpec(_NPUWorkerMixin, _CPUOffloadingSpec):
     """Single CPU-tier offloading with pinned host tensors and shared replicated mmap."""
 
-    extra_config_keys = _CPUOffloadingSpec.extra_config_keys | {"pin_shared_mmap"}
+    extra_config_keys = _CPUOffloadingSpec.extra_config_keys | {"pin_shared_mmap", "pack_pinned_slabs"}
 
     replicated_layout: bool = False
 
@@ -116,6 +116,14 @@ class NPUOffloadingSpec(_NPUWorkerMixin, _CPUOffloadingSpec):
         self,
         kv_caches: CanonicalKVCaches,
     ) -> NPUOffloadingWorker:
+        # Slab packing keeps the non-mmap single-tier path on PyTorch's pinned
+        # allocator; the replicated mmap path allocates region views instead.
+        pack_pinned_slabs = self.extra_config.get("pack_pinned_slabs", False)
+        if isinstance(pack_pinned_slabs, str):
+            pack_pinned_slabs = pack_pinned_slabs.lower() not in ("0", "false", "no")
+        else:
+            pack_pinned_slabs = bool(pack_pinned_slabs)
+
         blocks_per_chunk = self.blocks_per_chunk
         extra_kwargs: dict[str, Any] = {}
         if self.replicated_layout and self.num_chunks > 0:
@@ -131,6 +139,7 @@ class NPUOffloadingSpec(_NPUWorkerMixin, _CPUOffloadingSpec):
             kv_caches=kv_caches,
             blocks_per_chunk=blocks_per_chunk,
             num_cpu_blocks=self.num_chunks,
+            pack_pinned_slabs=pack_pinned_slabs,
             **extra_kwargs,
         )
 
