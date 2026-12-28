@@ -10,7 +10,14 @@ import torch
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_kv_rows
 
 from .c8_formats import QSAKVCacheFormat, qsa_c8_key_scale_bytes, qsa_c8_row_width
-from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, GBSA_RESIDUAL_TOKENS, qsa_gbsa_attention, qsa_int8_c8_attention
+from .gbsa import (
+    GBSA_COMPRESS_RATIO,
+    GBSA_PAGE_SIZE,
+    GBSA_RESIDUAL_TOKENS,
+    qsa_gbsa_attention,
+    qsa_int8_c8_attention,
+    quantize_qsa_query,
+)
 
 if TYPE_CHECKING:
     from .qsa import AscendQwen4ExpQSAAttention
@@ -222,6 +229,73 @@ def _gather_resolved_qsa_c8_pages(
     return _unpack_c8_pages(kv_format, native, heads, head_dim)
 
 
+def _attend_fused_qsa_int8_c8_pages(
+    layer: AscendQwen4ExpQSAAttention,
+    query: torch.Tensor,
+    keys: torch.Tensor,
+    values: torch.Tensor,
+    k_scale: torch.Tensor,
+    sparse_idx: torch.Tensor,
+    sparse_count: torch.Tensor,
+    lengths: torch.Tensor,
+    used_q: torch.Tensor,
+    table: torch.Tensor,
+    cu_q: torch.Tensor,
+    output: torch.Tensor,
+) -> torch.Tensor:
+    from vllm_ascend.ops.gbsa import (
+        GBSAQuantMode,
+        generic_block_sparse_attention,
+        generic_block_sparse_attention_metadata,
+    )
+
+    head_dim = query.shape[-1]
+    common = dict(
+        seqused_q=used_q,
+        cu_seqlens_q=cu_q,
+        seqused_kv=lengths,
+        layout_q="TND",
+        layout_kv="PA_BBND",
+        layout_sparse_pattern=4,
+        mask_mode=1,
+        quant_mode=GBSAQuantMode.INT8_QK_DYNAMIC_V_STATIC,
+        softmax_precision=0,
+        residual_block_mode=1,
+        is_consistent_topk=False,
+    )
+    q_input, q_scale = quantize_qsa_query(query)
+    metadata = generic_block_sparse_attention_metadata(
+        sparse_idx,
+        sparse_count,
+        q_input.shape[1],
+        1,
+        head_dim,
+        [1, GBSA_COMPRESS_RATIO],
+        max_seqlen_q=1,
+        max_seqlen_kv=int(table.shape[1] * GBSA_PAGE_SIZE),
+        **common,
+    )
+    result, _ = generic_block_sparse_attention(
+        q_input,
+        keys,
+        values,
+        sparse_idx,
+        sparse_count,
+        [1, GBSA_COMPRESS_RATIO],
+        metadata=metadata,
+        q_dequant_scale=q_scale,
+        k_dequant_scale=k_scale,
+        v_dequant_scale=layer.fa_v.scale,
+        p_quant_scale=layer.c8_p_scale,
+        attention_out_dtype=output.dtype,
+        block_table=table,
+        softmax_scale=head_dim**-0.5,
+        **common,
+    )
+    torch.where((lengths > 0).view(-1, 1, 1), result, result.new_zeros(()), out=output)
+    return output
+
+
 def _attend_resolved_qsa_c8_chunk(
     layer: AscendQwen4ExpQSAAttention,
     query: torch.Tensor,
@@ -234,6 +308,22 @@ def _attend_resolved_qsa_c8_chunk(
 ) -> None:
     num_queries = query.shape[0]
     cache_pages, page_tokens, _ = packed.shape
+    if (
+        allow_fused_gather
+        and layer.qsa_kv_format is QSAKVCacheFormat.INT8_C8
+        and layer.num_kv_heads == 1
+        and layer.head_dim == 256
+        and physical.device.type == "npu"
+    ):
+        from vllm_ascend.ops.triton.qwen4_exp.c8_hisparse import try_fused_qsa_int8_c8_decode_gather
+
+        fused = try_fused_qsa_int8_c8_decode_gather(packed, physical, lengths, page_stride_rows, layer.head_dim)
+        if fused is not None:
+            keys, values, k_scale, sparse_idx, sparse_count, used_q, table, cu_q = fused
+            _attend_fused_qsa_int8_c8_pages(
+                layer, query, keys, values, k_scale, sparse_idx, sparse_count, lengths, used_q, table, cu_q, output
+            )
+            return
     layout = None
     if (
         allow_fused_gather

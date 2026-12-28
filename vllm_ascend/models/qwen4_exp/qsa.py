@@ -3003,6 +3003,12 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 page_size_padded=None,
                 block_stride_alignment=row_bytes,
             )
+        else:
+            # Align hot/resident block strides to one packed K/V row rather than
+            # a full 128-token kernel page so BF16 draft layers do not inflate
+            # the shared slab LCM alongside C8 target layers.
+            row_bytes = self.num_kv_heads * 2 * self.head_dim * get_dtype_size(spec.dtype)
+            spec = replace(spec, block_stride_alignment=row_bytes)
         spec = replace(
             spec,
             cache_role=SparseCacheRole.SPARSE,

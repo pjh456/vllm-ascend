@@ -73,7 +73,7 @@ def test_supported_model_enables_policy_by_default(runner):
     assert runner.model_state.can_skip_spec_cpu_length_sync() is True
 
 
-def test_hisparse_device_lengths_only_for_target(runner):
+def test_hisparse_device_lengths_for_target_and_mtp_draft(runner):
     from vllm_ascend.models.qwen4_exp.hisparse import AscendQSAHiSparseBackend, AscendQSAHiSparseMetadataBuilder
 
     group = NS(
@@ -82,7 +82,11 @@ def test_hisparse_device_lengths_only_for_target(runner):
     )
     runner.attn_groups = [[group]]
     assert policy.can_skip_qwen_cpu_length_sync(runner)
-    runner.speculator.attn_groups.append([group])
+    runner.speculator.attn_groups = [[group]]
+    runner.speculator.attn_backend = AscendQSAHiSparseBackend
+    assert policy.can_skip_qwen_cpu_length_sync(runner)
+    unaudited = NS(backend=AscendQSAHiSparseBackend, get_metadata_builder=lambda _: object())
+    runner.speculator.attn_groups = [[unaudited]]
     assert not policy.can_skip_qwen_cpu_length_sync(runner)
 
 
