@@ -31,6 +31,7 @@ from vllm_ascend.core.kv_cache_interface import (
 from vllm_ascend.hisparse.indexer_pool import IndexerManager
 from vllm_ascend.hisparse.layout import HISPARSE_PAGE_TYPES, get_hisparse_layout
 from vllm_ascend.hisparse.utils import is_pooled_hisparse_indexer
+from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheViews
@@ -142,6 +143,11 @@ def prepare_hisparse_cache_views(
         _split_packed_pages(kv_cache_config, prepared_caches, packed_pages, layer_spans)
     _bind_indexer_views(prepared_caches, _get_indexer_view_specs(kv_cache_config), forward_context)
     _bind_packed_window_views(kv_cache_config, prepared_caches, forward_context)
+    if not vllm_version_is("0.34.0"):
+        from vllm_ascend.models.qwen4_exp.hisparse_indexer import bind_compact_qsa_hisparse_indexer
+
+        bind_compact_qsa_hisparse_indexer(kv_cache_config, prepared_caches)
+
     kv_caches.update(prepared_caches)
     if cache_views is not None:
         # The manager and kernel already use the same native block size.

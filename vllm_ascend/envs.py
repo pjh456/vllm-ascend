@@ -126,6 +126,13 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Disallow lazy TileLang kernel compilation at runtime for truthy values
     # ("1"/"true"/"yes"/"on"); precompile during warmup instead.
     "VLLM_ASCEND_HC_TILELANG_NO_RUNTIME_COMPILE": lambda: os.getenv("VLLM_ASCEND_HC_TILELANG_NO_RUNTIME_COMPILE", "0"),
+    # Opt A2 into the fused Triton QSA C8 HiSparse decode layout on A2. A3/A5
+    # always keep the fused path. Default: 0 (A2 uses the Torch staging path).
+    # Valid values: 0 or 1. This configuration is not sensitive.
+    "VLLM_ASCEND_QSA_C8_HISPARSE_FUSED_A2": lambda: os.getenv("VLLM_ASCEND_QSA_C8_HISPARSE_FUSED_A2", "0"),
+    # Share one gathered QSA C8 decode buffer across matching request layouts.
+    # Default: 0 (disabled). Valid values: 0 or 1. This configuration is not sensitive.
+    "VLLM_ASCEND_QSA_C8_HISPARSE_SHARED_DECODE": lambda: os.getenv("VLLM_ASCEND_QSA_C8_HISPARSE_SHARED_DECODE", "0"),
 }
 
 # end-env-vars-definition
