@@ -1,0 +1,7 @@
+pr: 28828
+entries:
+  - category: performance
+    text: >-
+      On Ascend A2 and A3 with INT8 QFA, set `enable_qfa_int8_direct_out` to
+      `true` in `--additional-config` to skip the BF16 attention output copy
+      during prefill and decode. The default `false` keeps the copy for comparison.
