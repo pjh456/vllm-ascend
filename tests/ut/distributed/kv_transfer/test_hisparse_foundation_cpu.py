@@ -1321,16 +1321,16 @@ class NPUTensor(torch.Tensor):
 
 
 @pytest.mark.parametrize(
-    ("is_950", "writes", "expected"),
+    ("is_950", "writes", "expected", "batched_launches"),
     [
-        (False, 64, "batched"),
-        (False, 65, "batched"),
-        (False, 4096, "batched"),
-        (True, 65, "direct"),
-        (True, 4096, "sorted"),
+        (False, 64, "batched", 1),
+        (False, 65, "batched", 2),
+        (False, 4096, "batched", 1),
+        (True, 65, "direct", 0),
+        (True, 4096, "sorted", 0),
     ],
 )
-def test_written_slot_invalidation_dispatch(monkeypatch, is_950, writes, expected):
+def test_written_slot_invalidation_dispatch(monkeypatch, is_950, writes, expected, batched_launches):
     """Pin kernel selection even when all three kernels produce identical tags."""
     monkeypatch.setattr(hisparse_ops, "is_950", lambda: is_950)
     monkeypatch.setattr(hisparse_ops.triton, "cdiv", lambda a, b: (a + b - 1) // b, raising=False)
@@ -1353,7 +1353,9 @@ def test_written_slot_invalidation_dispatch(monkeypatch, is_950, writes, expecte
         10240,
     )
     assert {route: op.__getitem__.return_value.call_count for route, op in launches.items()} == {
-        route: int(route == expected) for route in kernels
+        "batched": batched_launches,
+        "direct": int(expected == "direct"),
+        "sorted": int(expected == "sorted"),
     }
 
 

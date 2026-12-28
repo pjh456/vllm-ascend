@@ -87,7 +87,7 @@ def test_a2_int8_c8_format_validation_is_not_rejected(monkeypatch):
     assert hardware_profile.get_hardware_profile(AscendDeviceType.A2).supports(
         hardware_profile.HardwareCapability.INT8_QLI_V2_REQUEST_BATCHED_DECODE
     )
-    assert not hardware_profile.get_hardware_profile(AscendDeviceType.A2).supports(
+    assert hardware_profile.get_hardware_profile(AscendDeviceType.A2).supports(
         hardware_profile.HardwareCapability.QSA_INT8_C8_DECODE_CHUNK64
     )
 

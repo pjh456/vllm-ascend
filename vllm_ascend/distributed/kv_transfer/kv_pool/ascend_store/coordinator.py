@@ -375,6 +375,23 @@ class AscendStoreCoordinator:
                         mask = [not hit and (mask is None or mask[i]) for i, hit in enumerate(seen)]
                     query(group_id, mask)
 
+        return self.resolve_hit_tokens_from_exists(
+            block_hashes,
+            token_len,
+            exists,
+            log_context=log_context,
+            hbm_hit_tokens=hbm_hit_tokens,
+        )
+
+    def resolve_hit_tokens_from_exists(
+        self,
+        block_hashes: list[BlockHash],
+        token_len: int,
+        exists: set[tuple[int, bytes]],
+        *,
+        log_context: str = "reachable_lookup",
+        hbm_hit_tokens: int = 0,
+    ) -> int:
         if not exists and hbm_hit_tokens <= 0:
             logger.debug("%s: token_len=%d no pooled blocks found", log_context, token_len)
             return 0

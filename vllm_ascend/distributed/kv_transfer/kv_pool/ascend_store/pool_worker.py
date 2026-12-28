@@ -47,6 +47,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config impor
     PoolCachePolicy,
     get_group_cache_family,
     get_sharded_mamba_group_ids,
+    infer_cacheable_group_ids,
     infer_group_cache_families,
     infer_kv_head_put_step,
     infer_tp_mismatch_info,
@@ -80,6 +81,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import (
     iter_present_lookup_candidates,
     lookup_partial_hashes,
+    resolve_tail_key_boundaries,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
@@ -447,7 +449,12 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
             packed_c8_path = self.use_sparse and cache_dtype in ("fp8", "int8")
             architectures = getattr(self.hf_config, "architectures", None) or []
             backend_kwargs["lazy_init"] = (
-                self.use_compress or packed_c8_path or "Qwen4ExpForConditionalGeneration" in architectures
+                self.use_compress
+                or packed_c8_path
+                or any(
+                    arch in architectures
+                    for arch in ("Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration")
+                )
             )
         # The connector's extra_config (with MultiConnector the child's own
         # config, not the top-level one) carries the QoS the backends inject.
@@ -498,9 +505,25 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                 and self.backend_name == "memcache"
                 and not self.use_layerwise
                 and not self.use_kvpp
+                # The worker-side multi-Mamba exists probe fast path subsumes the
+                # coordinator replay-checkpoint probe; keep the two exclusive.
+                and not self._multi_mamba_exists_probe_active()
             ),
             num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
         )
+
+    def _multi_mamba_exists_probe_active(self) -> bool:
+        """Whether _lookup_with_coordinator's multi-Mamba exists probe handles hit lookup.
+
+        Mirrors the fast-path trigger there: non-partial lookups with more than one
+        Mamba group sharing a single effective block size (e.g. Qwen4-Exp 31 groups).
+        """
+        if self.enable_partial_hash_hits:
+            return False
+        groups = self.kv_cache_config.kv_cache_groups
+        cacheable = set(infer_cacheable_group_ids(groups))
+        mamba_ids = [i for i, group in enumerate(groups) if i in cacheable and is_mamba_group(group)]
+        return len(mamba_ids) > 1 and len({self.grouped_block_size[i] for i in mamba_ids}) == 1
 
     def _infer_group_uses_align_state(self) -> list[bool]:
         return [is_mamba_prefix_caching_group(group) for group in self.kv_cache_config.kv_cache_groups]
@@ -909,11 +932,23 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
             )
 
         # Host/device memory location and alignment are registration metadata shared by all backends.
+        self._hisparse_skip_host_groups = False
+        self._hisparse_unsharded_host_groups = False
+        if self._transfer_layout is not None:
+            from vllm_ascend.hisparse.host_pool import get_hisparse_host_pool_dedup_state
+
+            dedup_active, is_host_writer = get_hisparse_host_pool_dedup_state()
+            self._hisparse_skip_host_groups = bool(dedup_active and not is_host_writer)
+            self._hisparse_unsharded_host_groups = bool(dedup_active and is_host_writer)
         buffers = (
             self._transfer_layout.buffer_descriptors(registered_regions)
             if self._transfer_layout is not None
             else [BufferDescriptor(address=start, size_bytes=end - start) for start, end in registered_regions.values()]
         )
+        if self._hisparse_skip_host_groups:
+            from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import MemoryLocation
+
+            buffers = [b for b in buffers if b.memory_location is not MemoryLocation.HOST]
         self.m_store.register_buffer(buffers)
         self._registered_buffers = buffers
         self._start_kv_transfer_threads()
@@ -1259,15 +1294,218 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
             return None
         coordinator = self.cache_coordinator
         if coordinator.enable_partial_hash_hits:
-            prefixes = {
-                group: self._expand_lookup_key_variants(
-                    self.token_database._get_key_prefix(group), group, include_all_ranks
-                )
-                for group in coordinator.cacheable_group_ids
-            }
-            return lookup_partial_hashes(
-                coordinator, block_hashes, token_len, hbm_hit_tokens, prefixes, self.m_store, self.kv_role
+            # Query hash keys, then let Core's cache managers arbitrate a joint
+            # recoverable boundary. IO later restores the containing pages.
+            hashes = block_hashes[: token_len // self.hash_block_size]
+            if not hashes or not coordinator.cacheable_group_ids:
+                return StoreLookupResult(0)
+            mamba_groups = [g for g in coordinator.cacheable_group_ids if g in coordinator.mamba_group_ids]
+            non_mamba_groups = [g for g in coordinator.cacheable_group_ids if g not in coordinator.mamba_group_ids]
+            present: set[tuple[int, bytes]] = set()
+            if mamba_groups:
+                # Hybrid Mamba models store recurrent state only at explicit checkpoint
+                # boundaries. Probe one Mamba group on one rank first (O(N) keys instead
+                # of O(M * R * N)), verify all Mamba groups/ranks only at surviving
+                # checkpoints, then query only the needed non-Mamba block-end and tail keys.
+                probe_group = mamba_groups[0]
+                probe_prefix = self.token_database._get_key_prefix(probe_group)
+                hbm_start_idx = min(hbm_hit_tokens // self.hash_block_size, len(hashes))
+                probe_indices = list(range(hbm_start_idx, len(hashes)))
+                mamba_candidate_indices: list[int] = []
+                if probe_indices:
+                    probe_keys = [
+                        self._expand_lookup_key_variants(
+                            probe_prefix + block_hash_to_str(hashes[idx]),
+                            probe_group,
+                            include_all_ranks,
+                        )[0]
+                        for idx in probe_indices
+                    ]
+                    probe_values = self.m_store.exists(probe_keys)
+                    if probe_values is None or len(probe_values) != len(probe_keys):
+                        raise ValueError("Incomplete Store existence response")
+                    mamba_candidate_indices = [
+                        probe_indices[pos] for pos, value in enumerate(probe_values) if value == 1
+                    ]
+                if mamba_candidate_indices:
+                    m_keys, m_candidates, m_counts = [], [], []
+                    for group in mamba_groups:
+                        prefix = self.token_database._get_key_prefix(group)
+                        for idx in mamba_candidate_indices:
+                            value = hashes[idx]
+                            variants = self._expand_lookup_key_variants(
+                                prefix + block_hash_to_str(value),
+                                group,
+                                include_all_ranks,
+                            )
+                            m_keys.extend(variants)
+                            m_candidates.append((group, block_hash_to_bytes(value)))
+                            m_counts.append(len(variants))
+                    present.update(
+                        m_candidates[index] for index in iter_present_lookup_candidates(self.m_store, m_keys, m_counts)
+                    )
+                    surviving_mamba_indices = [
+                        idx
+                        for idx in mamba_candidate_indices
+                        if all((group, block_hash_to_bytes(hashes[idx])) in present for group in mamba_groups)
+                    ]
+                    if surviving_mamba_indices and non_mamba_groups:
+                        max_mamba_idx = max(surviving_mamba_indices)
+                        nm_keys, nm_candidates, nm_counts = [], [], []
+                        for group in non_mamba_groups:
+                            prefix = self.token_database._get_key_prefix(group)
+                            page = coordinator.group_effective_block_sizes[group]
+                            step = max(1, page // self.hash_block_size)
+                            proof_margin_tokens = coordinator.eagle_proof_margin_by_group.get(group, 0)
+                            proof_margin_blocks = (
+                                (proof_margin_tokens + self.hash_block_size - 1) // self.hash_block_size
+                                if proof_margin_tokens > 0
+                                else 0
+                            )
+                            hbm_block_start_idx = (hbm_hit_tokens // page) * step
+                            needed_indices: set[int] = set()
+                            max_needed_end = min(len(hashes), max_mamba_idx + 1 + proof_margin_blocks)
+                            for block_end_idx in range(hbm_block_start_idx + step - 1, max_needed_end, step):
+                                needed_indices.add(block_end_idx)
+                            for idx in surviving_mamba_indices:
+                                hit_tokens = (idx + 1) * self.hash_block_size
+                                proof_end_tokens = hit_tokens + proof_margin_tokens
+                                proof_page_end = min(
+                                    ((proof_end_tokens - 1) // page + 1) * step,
+                                    len(hashes),
+                                )
+                                for tail_idx in range(idx, proof_page_end):
+                                    needed_indices.add(tail_idx)
+                            for idx in sorted(needed_indices):
+                                value = hashes[idx]
+                                variants = self._expand_lookup_key_variants(
+                                    prefix + block_hash_to_str(value),
+                                    group,
+                                    include_all_ranks,
+                                )
+                                nm_keys.extend(variants)
+                                nm_candidates.append((group, block_hash_to_bytes(value)))
+                                nm_counts.append(len(variants))
+                        if nm_keys:
+                            present.update(
+                                nm_candidates[index]
+                                for index in iter_present_lookup_candidates(self.m_store, nm_keys, nm_counts)
+                            )
+            else:
+                keys, candidates, variant_counts = [], [], []
+                num_hbm_hashes = hbm_hit_tokens // self.hash_block_size
+                for group in coordinator.cacheable_group_ids:
+                    prefix = self.token_database._get_key_prefix(group)
+                    # Keep absolute hash positions for Core and tail keys. Core marks
+                    # the local prefix as present even when no external keys remain.
+                    for index in range(num_hbm_hashes, len(hashes)):
+                        value = hashes[index]
+                        variants = self._expand_lookup_key_variants(
+                            prefix + block_hash_to_str(value),
+                            group,
+                            include_all_ranks,
+                        )
+                        keys.extend(variants)
+                        candidates.append((group, block_hash_to_bytes(value)))
+                        variant_counts.append(len(variants))
+                if not keys:
+                    return StoreLookupResult(0)
+                present = {candidates[index] for index in iter_present_lookup_candidates(self.m_store, keys, variant_counts)}
+            pool = ExternalCachedBlockPool(
+                self.hash_block_size, present, num_hash_lookahead_tokens=coordinator.num_hash_lookahead_tokens
             )
+            hit = coordinator.find_partial_hit_tokens(
+                hashes,
+                token_len,
+                pool,
+                hbm_hit_tokens=hbm_hit_tokens,
+                apply_eagle=self.kv_role != "kv_producer",
+            )
+            if hit <= hbm_hit_tokens:
+                return StoreLookupResult(hit)
+            return StoreLookupResult(hit, resolve_tail_key_boundaries(coordinator, hashes, hit, pool))
+
+        mamba_groups = [g for g in coordinator.cacheable_group_ids if g in coordinator.mamba_group_ids]
+        non_mamba_groups = [g for g in coordinator.cacheable_group_ids if g not in coordinator.mamba_group_ids]
+        if len(mamba_groups) > 1 and len({coordinator.group_effective_block_sizes[g] for g in mamba_groups}) == 1:
+            # Multi-Mamba fast path (e.g. Qwen4 31 Mamba groups): instead of
+            # issuing 33 sequential exists() RPCs for ~75k keys per 300k request,
+            # probe one Mamba group on one rank first (298 keys, 1 RPC), then
+            # verify all Mamba groups/ranks ONLY at surviving checkpoints batched
+            # with non-Mamba groups up to max_mamba_end in a single second RPC.
+            aligned_len = (
+                (token_len + coordinator.lcm_block_size - 1) // coordinator.lcm_block_size
+            ) * coordinator.lcm_block_size
+            lookup_masks = coordinator.lookup_mask(aligned_len)
+            probe_group = mamba_groups[0]
+            probe_block_size = coordinator.group_effective_block_sizes[probe_group]
+            probe_lookup_start = hbm_hit_tokens // probe_block_size * probe_block_size
+            probe_entries = list(
+                self.token_database.process_token_key_strings(
+                    token_len,
+                    block_hashes,
+                    mask_num=probe_lookup_start,
+                    kv_cache_group_id=probe_group,
+                    chunk_mask=lookup_masks[probe_group],
+                )
+            )
+            hit_ends: set[int] = set()
+            if probe_entries:
+                probe_keys = [
+                    self._expand_lookup_key_variants(key_string, probe_group, include_all_ranks)[0]
+                    for _, _, key_string, _ in probe_entries
+                ]
+                probe_values = self.m_store.exists(probe_keys)
+                if probe_values is None or len(probe_values) != len(probe_keys):
+                    raise ValueError("Incomplete Store existence response")
+                hit_ends = {probe_entries[pos][1] for pos, value in enumerate(probe_values) if value == 1}
+            exists: set[tuple[int, bytes]] = set()
+            if hit_ends:
+                max_mamba_end = max(hit_ends)
+                batch_keys: list[str] = []
+                batch_candidates: list[tuple[int, bytes]] = []
+                batch_counts: list[int] = []
+                for group_id in mamba_groups:
+                    for _, end, key_string, chunk_hash in self.token_database.process_token_key_strings(
+                        max_mamba_end,
+                        block_hashes,
+                        mask_num=probe_lookup_start,
+                        kv_cache_group_id=group_id,
+                        chunk_mask=lookup_masks[group_id],
+                    ):
+                        if end not in hit_ends:
+                            continue
+                        variants = self._expand_lookup_key_variants(key_string, group_id, include_all_ranks)
+                        batch_keys.extend(variants)
+                        batch_candidates.append((group_id, block_hash_to_bytes(chunk_hash)))
+                        batch_counts.append(len(variants))
+                for group_id in non_mamba_groups:
+                    group_block_size = coordinator.group_effective_block_sizes[group_id]
+                    lookup_start = hbm_hit_tokens // group_block_size * group_block_size
+                    for _, _, key_string, chunk_hash in self.token_database.process_token_key_strings(
+                        max_mamba_end,
+                        block_hashes,
+                        mask_num=lookup_start,
+                        kv_cache_group_id=group_id,
+                        chunk_mask=lookup_masks[group_id],
+                    ):
+                        variants = self._expand_lookup_key_variants(key_string, group_id, include_all_ranks)
+                        batch_keys.extend(variants)
+                        batch_candidates.append((group_id, block_hash_to_bytes(chunk_hash)))
+                        batch_counts.append(len(variants))
+                if batch_keys:
+                    exists.update(
+                        batch_candidates[index]
+                        for index in iter_present_lookup_candidates(self.m_store, batch_keys, batch_counts)
+                    )
+            hit = coordinator.resolve_hit_tokens_from_exists(
+                block_hashes,
+                token_len,
+                exists,
+                log_context="KV pool coordinator lookup",
+                hbm_hit_tokens=hbm_hit_tokens,
+            )
+            return StoreLookupResult(hit)
 
         def query_group_hits(
             group_id: int,
@@ -1534,6 +1772,9 @@ class KVPoolWorker(BaseKVPoolWorker):
             self._transfer_layout.host_memory_group_ids if self._transfer_layout is not None else frozenset()
         )
 
+        skip_host_groups = bool(getattr(self, "_hisparse_skip_host_groups", False))
+        unsharded_host_groups = bool(getattr(self, "_hisparse_unsharded_host_groups", False))
+
         if self.can_put:
             self.kv_send_thread = KVCacheStoreSendingThread(
                 self.m_store,
@@ -1553,6 +1794,8 @@ class KVPoolWorker(BaseKVPoolWorker):
                 worker=self if self.tp_mismatch else None,
                 sharded_mamba_group_ids=self.sharded_mamba_group_ids,
                 host_memory_group_ids=host_memory_group_ids,
+                skip_host_groups=skip_host_groups,
+                unsharded_host_groups=unsharded_host_groups,
             )
         if self.load_async:
             self.kv_recv_thread = KVCacheStoreRecvingThread(
@@ -1566,6 +1809,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                 worker=self if self.tp_mismatch else None,
                 record_operation=self._record_kv_connector_operation,
                 host_memory_group_ids=host_memory_group_ids,
+                skip_host_groups=skip_host_groups,
             )
         try:
             for thread in (self.kv_send_thread, self.kv_recv_thread):
