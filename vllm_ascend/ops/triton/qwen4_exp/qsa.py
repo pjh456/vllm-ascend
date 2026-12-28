@@ -56,10 +56,11 @@ def _pack_qsa_group_indices_kernel(
     BLOCK_TOPK: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     OUTPUT_WIDTH: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
     MASK_GROUPS_INPLACE: tl.constexpr = False,
 ) -> None:
     row = tl.program_id(0)
-    columns = tl.arange(0, OUTPUT_WIDTH)
+    columns = tl.arange(0, BLOCK_SIZE)
     query_position = tl.load(query_positions_ptr + row)
     request = tl.load(token_to_req_ptr + row)
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
@@ -76,32 +77,25 @@ def _pack_qsa_group_indices_kernel(
         BLOCK_TOPK,
     )
     complete_groups = tl.maximum(complete_groups, 0).to(tl.int32)
-    if MASK_GROUPS_INPLACE:
-        if complete_groups < BLOCK_TOPK:
-            row_ptrs = output_ptr + row * stride_output_row + columns * stride_output_column
-            groups = tl.load(row_ptrs)
-            tl.store(row_ptrs, tl.where(columns < complete_groups, groups, -1))
-    else:
-        is_group = columns < BLOCK_TOPK
-        safe_group_column = tl.minimum(columns, BLOCK_TOPK - 1)
-        group = tl.load(
-            block_indices_ptr + row * stride_blocks_row + safe_group_column * stride_blocks_column,
-            mask=is_group & (columns < complete_groups),
-            other=-1,
-        )
-        tail_offset = columns - BLOCK_TOPK
-        tail_start = ((query_position + 1) // COMPRESS_RATIO) * COMPRESS_RATIO
-        tail_count = tl.minimum((query_position + 1) - tail_start, COMPRESS_RATIO - 1)
-        # Keep wide scalar position arithmetic, but use bounded int32 vectors.
-        valid_tail_count = tl.maximum(tl.minimum(tail_count, sequence_length - tail_start), 0).to(tl.int32)
-        tail = tail_start.to(tl.int32) + tail_offset
-        valid_tail = (~is_group) & (tail_offset >= 0) & (tail_offset < valid_tail_count)
-        packed = tl.where(is_group, group, tl.where(valid_tail, tail, -1))
-        tl.store(
-            output_ptr + row * stride_output_row + columns * stride_output_column,
-            packed,
-            mask=(row < rows) & (columns < OUTPUT_WIDTH),
-        )
+    is_group = columns < BLOCK_TOPK
+    group = tl.load(
+        block_indices_ptr + row * stride_blocks_row + columns * stride_blocks_column,
+        mask=is_group & (columns < complete_groups),
+        other=-1,
+    )
+    tail_offset = columns - BLOCK_TOPK
+    tail_start = ((query_position + 1) // COMPRESS_RATIO) * COMPRESS_RATIO
+    tail_count = tl.minimum((query_position + 1) - tail_start, COMPRESS_RATIO - 1)
+    # Keep wide scalar position arithmetic, but use bounded int32 vectors.
+    valid_tail_count = tl.maximum(tl.minimum(tail_count, sequence_length - tail_start), 0).to(tl.int32)
+    tail = tail_start.to(tl.int32) + tail_offset
+    valid_tail = (~is_group) & (tail_offset >= 0) & (tail_offset < valid_tail_count)
+    packed = tl.where(is_group, group, tl.where(valid_tail, tail, -1))
+    tl.store(
+        output_ptr + row * stride_output_row + columns * stride_output_column,
+        packed,
+        mask=(row < rows) & (columns < OUTPUT_WIDTH),
+    )
 
 
 @triton.jit(do_not_specialize=("num_rows", "num_blocks"))
@@ -550,7 +544,8 @@ def pack_qsa_group_indices_npu(
         COMPRESS_RATIO=compress_ratio,
         OUTPUT_WIDTH=output_width,
         MASK_GROUPS_INPLACE=mask_groups_inplace,
-        num_warps=1,
+        BLOCK_SIZE=triton.next_power_of_2(output_width),
+        num_warps=4,
     )
     return out
 
@@ -953,9 +948,8 @@ def _pack_qsa_group_indices_and_store_kv_kernel(
                 )
         else:
             is_group = columns < BLOCK_TOPK
-            safe_group_column = tl.minimum(columns, BLOCK_TOPK - 1)
             group = tl.load(
-                block_indices_ptr + row * stride_blocks_row + safe_group_column * stride_blocks_column,
+                block_indices_ptr + row * stride_blocks_row + columns * stride_blocks_column,
                 mask=selection_row & (columns < OUTPUT_WIDTH) & is_group & (columns < complete_groups),
                 other=-1,
             )
