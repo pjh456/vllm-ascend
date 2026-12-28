@@ -147,4 +147,3 @@ def register_ple_lookup_warmup(width: int, chunk: int, *, global_rows: bool = Fa
         return False
     _PLE_LOOKUP_KERNEL.register_warmup(width, chunk, global_rows)
     return True
-
