@@ -41,6 +41,7 @@ def _worker(region):
     worker._mmap_region = region
     worker._mmap_pinned = False
     worker._pinned_tensors = []
+    worker._pinned_slabs = []
     worker._pinned_registration = None
     return worker
 

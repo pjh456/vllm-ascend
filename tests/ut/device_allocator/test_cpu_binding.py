@@ -19,6 +19,8 @@ from collections import defaultdict
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, mock_open, patch
 
+import pytest
+
 import vllm_ascend.cpu_binding as cpu_binding_module
 from vllm_ascend.cpu_binding import (
     CpuAlloc,
@@ -30,6 +32,13 @@ from vllm_ascend.cpu_binding import (
 )
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.utils import AscendDeviceType
+
+
+@pytest.fixture(autouse=True)
+def _reset_host_offload_memory_flag():
+    # Native offload tests register process-wide host offload memory first;
+    # reset the flag so bind_memory tests observe a fresh process state.
+    cpu_binding_module._HOST_OFFLOAD_MEMORY_REGISTERED = False
 
 
 def make_cpu_alloc(rank_id=0):
