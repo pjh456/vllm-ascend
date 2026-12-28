@@ -3,6 +3,7 @@
 
 import ctypes
 import gc
+import importlib
 import sys
 import types
 from contextlib import nullcontext
@@ -39,6 +40,7 @@ from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferMa
 # Clean up stale mock modules installed by other kv offload tests that replace
 # real kv_transfer packages with fake modules, breaking imports of this package.
 _kv_xfer = "vllm_ascend.distributed.kv_transfer"
+_preempt_offload_pfx = "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload"
 _vllm_kv_xfer = "vllm.distributed.kv_transfer"
 _saved_modules: dict[str, types.ModuleType] = {}
 _to_remove = []
@@ -49,30 +51,32 @@ for _module_name in _to_remove:
     _saved_modules[_module_name] = sys.modules.pop(_module_name)
 
 from vllm_ascend.core.recompute_scheduler import RecomputeScheduler  # noqa: E402
-from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload import (  # noqa: E402
-    manager as preempt_manager,
-)
-from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.manager import (  # noqa: E402
-    PreemptedRequestState,
-    PreemptOffloadScheduler,
-    TransferMeta,
-)
-from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.metadata import (  # noqa: E402
-    INVALID_JOB_ID,
-    MambaConvLoadMeta,
-    PreemptOffloadMetadata,
-    PreemptOffloadWorkerMetadata,
-)
-from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.preempt_offload_connector import (  # noqa: E402
-    PreemptOffloadConnectorV1,
-)
-from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.worker import (  # noqa: E402
-    MambaConvCacheBinding,
-    PreemptOffloadWorker,
-)
 
 for _module_name, _module in _saved_modules.items():
+    if _module_name.startswith(_preempt_offload_pfx):
+        # Keep the freshly reimported preempt_offload modules: this file's
+        # classes and the string-target patch() below must share one instance
+        # set when an earlier-imported test file left them in sys.modules.
+        continue
     sys.modules[_module_name] = _module
+
+# Bind the preempt_offload names to the sys.modules instances kept above so
+# patch("...preempt_offload.<attr>") hits the same modules the classes below use.
+_pm = importlib.import_module(f"{_preempt_offload_pfx}.manager")
+_meta = importlib.import_module(f"{_preempt_offload_pfx}.metadata")
+_conn = importlib.import_module(f"{_preempt_offload_pfx}.preempt_offload_connector")
+_worker = importlib.import_module(f"{_preempt_offload_pfx}.worker")
+preempt_manager = _pm
+PreemptedRequestState = _pm.PreemptedRequestState
+PreemptOffloadScheduler = _pm.PreemptOffloadScheduler
+TransferMeta = _pm.TransferMeta
+INVALID_JOB_ID = _meta.INVALID_JOB_ID
+MambaConvLoadMeta = _meta.MambaConvLoadMeta
+PreemptOffloadMetadata = _meta.PreemptOffloadMetadata
+PreemptOffloadWorkerMetadata = _meta.PreemptOffloadWorkerMetadata
+PreemptOffloadConnectorV1 = _conn.PreemptOffloadConnectorV1
+MambaConvCacheBinding = _worker.MambaConvCacheBinding
+PreemptOffloadWorker = _worker.PreemptOffloadWorker
 
 
 def _make_group(
