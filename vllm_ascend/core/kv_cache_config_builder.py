@@ -104,6 +104,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_pool_bytes_per_block,
     is_qsa_hisparse_enabled,
     is_qwen4_exp_kv_cache_groups,
+    preserve_qsa_pd_indexer_pages,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
 
@@ -284,6 +285,11 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if is_hisparse_enabled(vllm_config):
             layout = get_hisparse_layout(tuple(config.spec for config in configs.values()), configs)
             hisparse_groups = layout.make_groups(vllm_config, configs, builder=self)
+            hisparse_groups = preserve_qsa_pd_indexer_pages(vllm_config, hisparse_groups, configs)
+            if is_qsa_hisparse_enabled(vllm_config):
+                from vllm_ascend.models.qwen4_exp.hisparse_indexer import compact_qsa_hisparse_indexer
+
+                hisparse_groups = compact_qsa_hisparse_indexer(vllm_config, hisparse_groups)
             return _apply_hisparse_ascendstore_admission(vllm_config, hisparse_groups)
 
         policy = _select_layout_policy(configs.values())

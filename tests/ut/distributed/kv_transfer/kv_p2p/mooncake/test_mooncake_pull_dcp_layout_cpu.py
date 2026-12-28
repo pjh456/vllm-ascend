@@ -170,6 +170,7 @@ def worker():
             "worker_rank_to_dcp_rank": single_pcp_dcp_rank,
             "get_spec_dcp_size": load_helper("utils.py", "get_spec_dcp_size"),
             "get_spec_dcp_rank": load_helper("utils.py", "get_spec_dcp_rank"),
+            "CompactQSAHiSparseIndexerSpec": type("CompactQSAHiSparseIndexerSpec", (), {}),
         },
     )
     mixin = load_class("base_worker.py", "MooncakeTransferAddressMixin", {"_validate_nhd_tp"})

@@ -1,0 +1,14 @@
+pr: 29100
+entries:
+  - category: feature
+    hardware: [A2, A3]
+    text: >-
+      Qwen4-35B-A3B and Qwen3.8-Flash-Next can now run INT8 C8 QSA HiSparse
+      decode with row-level packed Host pages and a fused decode layout on
+      Atlas A3; Atlas A2 keeps the Torch staging path unless
+      VLLM_ASCEND_QSA_C8_HISPARSE_FUSED_A2=1 is set.
+  - category: config
+    text: >-
+      Added VLLM_ASCEND_QSA_C8_HISPARSE_FUSED_A2 (A2-only fused C8 decode
+      opt-in, default 0) and VLLM_ASCEND_QSA_C8_HISPARSE_SHARED_DECODE
+      (shared gathered decode buffer, default 0); both accept 0 or 1.
