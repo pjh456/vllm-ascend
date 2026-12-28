@@ -18,6 +18,7 @@ from typing import Any
 import torch
 
 from vllm_ascend.ops.gbsa import generic_block_sparse_attention_metadata
+from vllm_ascend.ops.triton.qwen4_exp.gbsa_decode import prepare_decode_counts
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import qli_padded_query_heads
 
 from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
@@ -163,6 +164,9 @@ class Qwen4ExpPreparedInputAdapter:
         self._rope_buffers: dict[tuple[int, tuple[int, ...], torch.dtype, torch.device], torch.Tensor] = {}
         self._graph_query_offsets: dict[tuple[torch.device, int, int], torch.Tensor] = {}
         self._metadata_buffers: dict[tuple[object, ...], torch.Tensor] = {}
+        self._small_gbsa_geometry: dict[
+            tuple[bool, int, int, int, torch.device], tuple[torch.Tensor, torch.Tensor | None]
+        ] = {}
         self.register_layers(layers)
 
     def register_layers(self, layers: Iterable[torch.nn.Module], *, is_draft: bool = False) -> None:
@@ -652,24 +656,47 @@ class Qwen4ExpPreparedInputAdapter:
             return
         if graph_cu_q is not None and graph_offsets is not None and not fixed_width:
             graph_cu_q.copy_(graph_offsets)
-        # Match both Python indexing and the Triton preparation kernel: a
-        # negative request index addresses from the end, so graph-padding -1
-        # rows use the final request rather than request zero.
-        req_i64 = token_to_req.to(torch.int64)
-        visible = torch.minimum(
-            positions.add(1).clamp_min(0),
-            raw.seq_lens[req_i64],
-        ).to(torch.int32)
-        # GBSA handles the incomplete group implicitly, outside the indexer's top-k budget.
-        counts = visible.floor_divide(GBSA_COMPRESS_RATIO).clamp_max(max_groups)
-        sparse_count = counts.unsqueeze(0).expand(num_kv_heads, -1).contiguous()
-        sparse_idx = torch.zeros(
-            (num_kv_heads, rows, max_groups),
-            dtype=torch.int32,
-            device=positions.device,
-        )
+        fused = None
+        if full_graph and request_layout and fixed_width:
+            fused = prepare_decode_counts(
+                token_to_req, positions, raw.seq_lens, num_kv_heads, max_groups, with_mask=is_int8
+            )
+        if fused is None:
+            # Match both Python indexing and the Triton preparation kernel: a
+            # negative request index addresses from the end, so graph-padding -1
+            # rows use the final request rather than request zero.
+            req_i64 = token_to_req.to(torch.int64)
+            visible = torch.minimum(
+                positions.add(1).clamp_min(0),
+                raw.seq_lens[req_i64],
+            ).to(torch.int32)
+            # GBSA handles the incomplete group implicitly, outside the indexer's top-k budget.
+            counts = visible.floor_divide(GBSA_COMPRESS_RATIO).clamp_max(max_groups)
+            sparse_count = counts.unsqueeze(0).expand(num_kv_heads, -1).contiguous()
+        else:
+            sparse_count, _ = fused
+        # Metadata consumes shape and valid counts here; LI supplies the
+        # selected indices later. These two inputs are immutable.
+        geometry_key = (request_layout, num_kv_heads, rows, max_groups, positions.device)
+        geometry = self._small_gbsa_geometry.get(geometry_key) if full_graph else None
+        if geometry is None:
+            # BF16 graph metadata consumes index geometry; attention receives the real indices separately.
+            allocate_indices = torch.empty if full_graph and not is_quantized else torch.zeros
+            sparse_idx = allocate_indices(
+                (num_kv_heads, rows, max_groups),
+                dtype=torch.int32,
+                device=positions.device,
+            )
+            fallback_cu_q = (
+                None if request_layout else torch.arange(rows + 1, dtype=torch.int64, device=positions.device)
+            )
+            # Limit persistent storage to the small decode signatures.
+            if full_graph and rows <= 64 and max_groups <= 512 and num_kv_heads <= 4:
+                self._small_gbsa_geometry[geometry_key] = (sparse_idx, fallback_cu_q)
+        else:
+            sparse_idx, fallback_cu_q = geometry
         if cu_q is None:
-            cu_q = torch.arange(rows + 1, dtype=torch.int64, device=positions.device)
+            cu_q = fallback_cu_q
             kv_lengths = visible
         else:
             kv_lengths = raw.seq_lens
@@ -727,7 +754,9 @@ class Qwen4ExpPreparedInputAdapter:
                 if (full_graph and used_q is not None)
                 else used_q
             )
-            if request_layout:
+            if fused is not None:
+                _, has_visible = fused
+            elif request_layout:
                 req_idx = torch.where(req_i64 < 0, req_i64 + requests, req_i64)
                 has_visible = ((positions >= 0) & (kv_lengths[req_idx] > 0)).view(-1, 1, 1)
             else:

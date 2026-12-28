@@ -1477,7 +1477,8 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         return result
 
 
-_qsa_metadata_options = ContextVar("qsa_metadata_options", default=(False, False))
+_qsa_full_graph_replay = ContextVar("qsa_full_graph_replay", default=False)
+_qsa_use_triton_indexer = ContextVar("qsa_use_triton_indexer", default=True)
 _qsa_indexer_buffer_cache: ContextVar[dict[tuple[object, ...], tuple[torch.Tensor, torch.Tensor]] | None] = ContextVar(
     "qsa_indexer_buffer_cache", default=None
 )
@@ -1498,16 +1499,28 @@ def _qsa_cp_layout(
 
 @contextmanager
 def qsa_metadata_build_scope(
-    *, full_graph: bool, use_triton_indexer: bool = False, share_indexer_buffers: bool = False
+    *, full_graph: bool, use_triton_indexer: bool = True, share_indexer_buffers: bool = False
 ) -> Iterator[None]:
-    """Expose the Qwen model state's replay mode and Indexer builder choice."""
-    token = _qsa_metadata_options.set((full_graph, use_triton_indexer))
+    """Expose the Qwen model state's replay mode during the parent metadata build."""
+    token = _qsa_full_graph_replay.set(full_graph)
+    use_triton_token = _qsa_use_triton_indexer.set(use_triton_indexer)
     buffer_token = _qsa_indexer_buffer_cache.set({} if share_indexer_buffers else None)
     try:
         yield
     finally:
-        _qsa_metadata_options.reset(token)
+        _qsa_full_graph_replay.reset(token)
+        _qsa_use_triton_indexer.reset(use_triton_token)
         _qsa_indexer_buffer_cache.reset(buffer_token)
+
+
+@contextmanager
+def _qsa_torch_indexer_metadata_scope() -> Iterator[None]:
+    """Force the Torch indexer metadata fallback for direct PCP builder calls."""
+    token = _qsa_use_triton_indexer.set(False)
+    try:
+        yield
+    finally:
+        _qsa_use_triton_indexer.reset(token)
 
 
 def _resolve_union_config(
@@ -1736,7 +1749,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         for_capture: bool = False,
         is_runtime_idle_dp: bool = False,
     ):
-        full_graph_mode, _ = _qsa_metadata_options.get()
+        full_graph_mode = _qsa_full_graph_replay.get()
         use_dcp, pcp_context, full_pcp_graph = _qsa_cp_layout(self.vllm_config, common_attn_metadata)
         if full_pcp_graph:
             common_attn_metadata = common_attn_metadata.replace(num_actual_tokens=common_attn_metadata.graph_pad_size)
@@ -2226,7 +2239,6 @@ upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
 
 
 # The upstream builder resolves the metadata function from its module globals.
-# Scope the Triton path to the active model's attention preparation.
 def _qsa_indexer_contract(
     common: CommonAttentionMetadata,
     token_to_req_buffer: torch.Tensor,
@@ -2261,9 +2273,23 @@ def _qsa_indexer_contract(
     )
 
 
+def _normalize_qsa_metadata_indices(common: CommonAttentionMetadata) -> CommonAttentionMetadata:
+    """Normalize index vectors to contiguous int32 for the Ascend Triton kernel."""
+    query_start_loc = getattr(common, "query_start_loc", None)
+    seq_lens = getattr(common, "seq_lens", None)
+    if not (isinstance(query_start_loc, torch.Tensor) and isinstance(seq_lens, torch.Tensor)):
+        return common
+    updates: dict[str, torch.Tensor] = {}
+    if query_start_loc.dtype != torch.int32 or not query_start_loc.is_contiguous():
+        updates["query_start_loc"] = query_start_loc.to(torch.int32).contiguous()
+    if seq_lens.dtype != torch.int32 or not seq_lens.is_contiguous():
+        updates["seq_lens"] = seq_lens.to(torch.int32).contiguous()
+    return common.replace(**updates) if updates else common
+
+
 def _build_qsa_indexer_metadata(common_attn_metadata: CommonAttentionMetadata, *buffers, **kwargs):
+    """Build QSA indexer metadata on NPU with the upstream arbitrary-request Triton kernel."""
     common = common_attn_metadata
-    _, use_triton_indexer = _qsa_metadata_options.get()
     buffer_cache = _qsa_indexer_buffer_cache.get()
     if buffer_cache is not None and len(buffers) >= 2:
         # Raw and compressed indexer caches derive identical token_to_req and
@@ -2277,16 +2303,13 @@ def _build_qsa_indexer_metadata(common_attn_metadata: CommonAttentionMetadata, *
         else:
             buffers = (*shared, *buffers[2:])
     if (
-        use_triton_indexer
-        and 0 < common.num_actual_tokens == common.num_reqs * common.max_query_len
+        _qsa_use_triton_indexer.get()
+        and HAS_TRITON
+        and common.num_reqs > 0
+        and common.num_actual_tokens > 0
         and common.query_start_loc.device.type == "npu"
-        and common.is_prefilling is not None
-        # Only branch on host flags, including one-token prefills.
-        and common.is_prefilling.device.type == "cpu"
-        and not common.is_prefilling.any()
     ):
-        # Core disables CUDA PDL on Ascend. One launch fills positions, slots
-        # and compression work for this indexer cache group.
+        common = _normalize_qsa_metadata_indices(common)
         metadata = qsa_indexer.build_qsa_metadata_triton(common, *buffers, **kwargs)
         # FIA appends device boundaries for dummy requests. Match Core's Torch
         # padding even when an MTP dummy spans several query positions.
@@ -2314,7 +2337,7 @@ class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
     ) -> qsa_indexer.QSAIndexerMetadata:
         common = common_attn_metadata
         # Honor the HiSparse metadata dispatch selected by the model state.
-        _, use_triton_indexer = _qsa_metadata_options.get()
+        use_triton_indexer = _qsa_use_triton_indexer.get()
         if (
             use_triton_indexer
             or not HAS_TRITON
@@ -2408,6 +2431,10 @@ class AscendPCPQSAIndexerMetadataBuilder(AscendQSAStateMetadataBuilder):
         self.write_builder = AscendQSAStateMetadataBuilder(kv_cache_spec, layer_names, vllm_config, device)
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
+        with _qsa_torch_indexer_metadata_scope():
+            return self._build_pcp_metadata(common_prefix_len, common_attn_metadata, fast_build)
+
+    def _build_pcp_metadata(self, common_prefix_len, common_attn_metadata, fast_build=False):
         use_dcp, context, full_pcp_graph = _qsa_cp_layout(self.vllm_config, common_attn_metadata)
         if full_pcp_graph:
             query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
