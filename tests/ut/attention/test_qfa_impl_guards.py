@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Tests for QFA INT8 startup guards and batch metadata."""
+"""Tests for QFA INT8 startup guards, batch metadata and output handling."""
 
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -164,6 +164,60 @@ def test_updatable_graph_capture_shares_qfa_step_lengths_across_layers():
     assert second is first
     assert metadata.qfa_int8_step_cache == {}
     assert "lengths" in next(iter(graph.capture_resources.values()))
+
+
+@pytest.mark.parametrize("direct_out", [False, True])
+@pytest.mark.parametrize("tokens", [1, 3])
+def test_qfa_writes_only_live_rows(direct_out, tokens):
+    impl = _impl_with(SimpleNamespace(model_config=SimpleNamespace(max_model_len=128)))
+    impl.num_heads, impl.num_kv_heads, impl.head_size = 2, 1, 128
+    impl.scale, impl.sliding_window, impl.attn_type = 1.0, None, "decoder"
+    impl._direct_out, impl._p_scale = direct_out, None
+    layer = SimpleNamespace(v_cache_scale=torch.ones(1))
+    metadata = SimpleNamespace(
+        num_actual_tokens=tokens,
+        max_query_len=tokens,
+        query_start_loc_gpu=torch.tensor([0, tokens]),
+        seq_lens_gpu=torch.tensor([tokens]),
+        block_tables=torch.tensor([[0]]),
+    )
+    query = torch.zeros(tokens + 1, 2, 128, dtype=torch.bfloat16)
+    kv_cache = (torch.empty(1),) * 3
+    quantized = (query[:tokens].to(torch.int8), torch.ones(tokens, 2))
+    flashinfer = MagicMock()
+
+    def attend(*args, out=None, **kwargs):
+        if direct_out:
+            dest, lse = out
+            assert dest.data_ptr() == output.data_ptr()
+            assert dest.shape == (tokens, 2, 128)
+            assert lse.shape == (0,) and lse.dtype == torch.float32
+        else:
+            assert out is None
+            dest = torch.empty_like(query[:tokens])
+        return dest.fill_(value), None
+
+    flashinfer.quant_flash_attn.side_effect = attend
+    with (
+        patch.object(torch.npu, "is_current_stream_capturing", return_value=False),
+        patch.dict("sys.modules", {"flashinfer": flashinfer}),
+        patch("vllm_ascend.attention.attention_int8_gqa.torch_npu.npu_dynamic_quant", return_value=quantized),
+    ):
+        # Reuse the step metadata across layers with distinct output buffers.
+        for value in (1, 2):
+            output = torch.full_like(query, -1)
+            result = impl.forward(layer, query, None, None, kv_cache, metadata, output=output)
+            assert result is output
+            assert torch.all(output[:tokens] == value)
+            assert torch.all(output[tokens:] == -1)
+            assert "out" not in flashinfer.quant_flash_attn_metadata.call_args.kwargs
+            assert "out" not in metadata.qfa_int8_step_cache["qfa_options"]
+
+        if direct_out:
+            # A comparison run must not silently switch back to the copy path.
+            for invalid in (query.half(), torch.empty_like(query).transpose(1, 2)):
+                with pytest.raises(ValueError, match="contiguous BF16"):
+                    impl.forward(layer, query, None, None, kv_cache, metadata, output=invalid)
 
 
 @dataclass

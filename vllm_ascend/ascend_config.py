@@ -985,6 +985,7 @@ class AscendConfig:
     # only takes effect when profiler_config.torch_profiler_with_stack is true.
     torch_npu_profiler_with_stack: bool = False
     enable_transpose_kv_cache_by_block: bool = True
+    enable_qfa_int8_direct_out: bool = False
     weight_nz_mode: int = 1
     fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
     # NPU operator execution timeout in seconds (default: 60; values below 1 are invalid).
@@ -1283,6 +1284,19 @@ class AscendConfig:
                 prefill_tp_size = min(prefill_tp_size, num_kv_head)
                 decode_tp_size = min(decode_tp_size, num_kv_head)
                 self.pd_head_ratio = prefill_tp_size // decode_tp_size
+
+        if self.enable_qfa_int8_direct_out:
+            from vllm_ascend.utils import is_qfa_int8_kv_quant
+
+            # Drafts inherit the target's additional_config but can use a different KV cache.
+            if is_draft_config_context() and vc.cache_config.cache_dtype != "int8":
+                self.enable_qfa_int8_direct_out = False
+            elif not is_qfa_int8_kv_quant(vc):
+                raise ValueError(
+                    "enable_qfa_int8_direct_out requires --kv-cache-dtype int8 and QK_INT8_DYNAMIC_V_INT8."
+                )
+            elif not get_current_hardware_profile().supports(HardwareCapability.QFA_INT8_PAGED_ATTENTION):
+                raise ValueError("enable_qfa_int8_direct_out requires A2/A3 hardware.")
 
         # Sparse C8 derivation. StoreKVBlock can be disabled by users, and is
         # otherwise enabled only for SFA + Lightning Indexer C8 on PD prefill
