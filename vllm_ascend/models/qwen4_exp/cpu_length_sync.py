@@ -111,9 +111,16 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
                 allowed_builders[AscendPLEBackend] = (AscendPLEMetadataBuilder,)
                 allowed_builders[PleShortConvAttentionBackend] += (AscendPLEMetadataBuilder,)
             # The dense MTP backend changes layout negotiation only. Its
-            # metadata builder is shared with dense QSA, unlike the HiSparse target.
-            draft_qsa_backends = (AscendQSABackend, ascend_qsa.AscendQSAHiSparseDraftBackend)
+            # metadata builder is shared with dense QSA, unlike the HiSparse
+            # target. The heterogeneous C8/BF16 draft route uses the plain
+            # HiSparse backend; the dense-MTP route uses the draft backend.
+            draft_qsa_backends = (
+                AscendQSABackend,
+                ascend_qsa.AscendQSAHiSparseDraftBackend,
+                AscendQSAHiSparseBackend,
+            )
             allowed_builders[ascend_qsa.AscendQSAHiSparseDraftBackend] = (AscendQSAMetadataBuilder,)
+            allowed_builders[AscendQSAHiSparseBackend] = (AscendQSAHiSparseMetadataBuilder,)
             draft_supported = (
                 any(backend in draft_qsa_backends for backend, _ in draft_pairs)
                 and runner.speculator.attn_architecture == "QSA"

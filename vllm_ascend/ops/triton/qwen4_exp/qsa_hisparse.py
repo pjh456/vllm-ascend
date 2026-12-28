@@ -27,6 +27,37 @@ def _expand_qsa_decode_indices_kernel(
     tl.store(output_ptr + row * output_stride + lane, tl.where(full_group, token, index), live)
 
 
+@triton.jit(do_not_specialize=["compact_stride", "output_stride"])
+def _expand_qsa_decode_indices_tiled_kernel(
+    compact_ptr,
+    output_ptr,
+    compact_stride,
+    output_stride,
+    GROUPS: tl.constexpr,
+    TILE_G: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    RESIDUAL_TOKENS: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    tiles_per_row: tl.constexpr = GROUPS // TILE_G
+    row = pid // tiles_per_row
+    tile = pid % tiles_per_row
+    g0 = tile * TILE_G
+    tg = tl.arange(0, TILE_G)
+    lane = tl.arange(0, COMPRESS_RATIO)
+    index = tl.load(compact_ptr + row * compact_stride + g0 + tg)
+    token = tl.where(index[:, None] >= 0, index[:, None] * COMPRESS_RATIO + lane[None, :], -1)
+    tl.store(
+        output_ptr + row * output_stride + g0 * COMPRESS_RATIO + tg[:, None] * COMPRESS_RATIO + lane[None, :],
+        token,
+    )
+    if tile == tiles_per_row - 1:
+        r = tl.arange(0, COMPRESS_RATIO)
+        rmask = r < RESIDUAL_TOKENS
+        tail = tl.load(compact_ptr + row * compact_stride + GROUPS + r, mask=rmask, other=-1)
+        tl.store(output_ptr + row * output_stride + GROUPS * COMPRESS_RATIO + r, tail, mask=rmask)
+
+
 def expand_qsa_decode_indices(compact: torch.Tensor, out: torch.Tensor, compress_ratio: int) -> None:
     """Write expanded LI-v2 groups and their original tail into the resolver buffer."""
     if compact.ndim != 2 or out.ndim != 2 or compact.dtype != torch.int32 or out.dtype != torch.int32:
@@ -45,6 +76,22 @@ def expand_qsa_decode_indices(compact: torch.Tensor, out: torch.Tensor, compress
     expected_shape = (compact.shape[0], groups * compress_ratio + residual_tokens)
     if out.shape != expected_shape:
         raise ValueError(f"QSA decode expansion output shape must be {expected_shape}, got {tuple(out.shape)}")
+    if compact.shape[0] == 0:
+        return
+    tile_g = 64
+    if compress_ratio == 4 and groups % tile_g == 0:
+        tiles_per_row = groups // tile_g
+        _expand_qsa_decode_indices_tiled_kernel[(compact.shape[0] * tiles_per_row,)](
+            compact,
+            out,
+            compact.stride(0),
+            out.stride(0),
+            GROUPS=groups,
+            TILE_G=tile_g,
+            COMPRESS_RATIO=compress_ratio,
+            RESIDUAL_TOKENS=residual_tokens,
+        )
+        return
     _expand_qsa_decode_indices_kernel[(compact.shape[0],)](
         compact,
         out,
