@@ -26,6 +26,7 @@ def _build_embedding(monkeypatch, group):
         ),
         model_config=SimpleNamespace(hf_text_config=text),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+        lora_config=None,
     )
     monkeypatch.setattr(model, "get_ascend_device_type", lambda: None)
     monkeypatch.setattr(head_parallel, "get_head_parallel_size", lambda _: 2)
@@ -60,6 +61,7 @@ def _wrapper(layer, multimodal):
     wrapper = cls.__new__(cls)
     nn.Module.__init__(wrapper)
     core = model.AscendQwen4ExpModel.__new__(model.AscendQwen4ExpModel)
+    core._fuse_vocab_embedding = True
     nn.Module.__init__(core)
     core.embed_tokens = layer
     if multimodal:
