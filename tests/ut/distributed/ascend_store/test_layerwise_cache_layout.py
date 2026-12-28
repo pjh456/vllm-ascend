@@ -18,6 +18,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     LayerwiseCachePlanner,
@@ -33,6 +34,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_reuse_layout,
     get_physical_layer_index,
 )
+from vllm_ascend.models.qwen4_exp.cache_reuse import QWEN4_EXP_CACHE_REUSE_POLICY
 
 
 def _group(names, spec, manager_cls=FullAttentionManager, **params):
@@ -339,3 +341,17 @@ def test_invalid_native_view_is_rejected(changes, message):
     config.kv_cache_tensors[-1] = replace(config.kv_cache_tensors[-1], **changes)
     with pytest.raises(ValueError, match=message):
         _plan(config, _runtime(3, 1), {AttentionSpec: True})
+
+
+@pytest.mark.parametrize("model_type", ["qwen4_moe", "qwen4_moe_text"])
+def test_qwen4_moe_alias_resolves_reuse_policy_and_plans_layout(model_type):
+    names = [f"model.layers.{index}.self_attn" for index in range(4)]
+    # Qwen4Exp production groups carry FullAttentionSpec, the type QWEN4_EXP's
+    # reuse rules are keyed on.
+    spec = FullAttentionSpec(block_size=2, num_kv_heads=1, head_size=8, head_size_v=8, dtype=torch.int8)
+    config = _native_config([_group(names, spec)])
+    runtime = _runtime(4, 1, model_type=model_type)
+    assert get_cache_reuse_policy(runtime) is QWEN4_EXP_CACHE_REUSE_POLICY
+    layout = plan_layerwise_cache_reuse(config, runtime)
+    assert layout is not None
+    assert layout.reused_cache_names == set(names[1:])

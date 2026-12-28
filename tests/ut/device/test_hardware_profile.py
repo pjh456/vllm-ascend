@@ -64,6 +64,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
         HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
         HardwareCapability.INT8_QLI_V2_REQUEST_BATCHED_DECODE,
+        HardwareCapability.QSA_INT8_C8_DECODE_CHUNK64,
         HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
         HardwareCapability.MM_REDUCE_SCATTER_BF16,
         HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,

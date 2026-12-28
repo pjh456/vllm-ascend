@@ -33,6 +33,8 @@ _SORT_BUFFER_LIMIT_BYTES = 768 * 1024
 _RESOLVER_ALIGNMENT = 512
 _ALIGNED_RESOLVER_OUTPUTS = ("hot_indices", "attention_indices")
 _BATCH_INVALIDATE_MAX_WRITES = 64
+_BATCH_INVALIDATE_ARCH22_SPLIT_MAX = 256
+_ARCH22_SORTED_SEARCH_STEPS = 16
 _BATCH_INVALIDATE_TILE = 2048
 
 # Reserve an aligned record for the compact attention bitmap in each plan row.
@@ -478,15 +480,11 @@ class HiSparseNPUOps:
         if region_stride == 0 or num_state_rows == 0 or groups == 0:
             return
         if not is_950():
-            split = (
-                _BATCH_INVALIDATE_MAX_WRITES < num_tokens <= 2 * _BATCH_INVALIDATE_MAX_WRITES
-                and qsa_eager_slot_invalidation is not None
-                and qsa_eager_slot_invalidation()
-            )
-            if split:
+            split = _BATCH_INVALIDATE_MAX_WRITES < num_tokens <= _BATCH_INVALIDATE_ARCH22_SPLIT_MAX
+            if num_tokens <= _BATCH_INVALIDATE_MAX_WRITES or split:
                 grid = (triton.cdiv(region_stride, _BATCH_INVALIDATE_TILE), groups)
-                # Both launches use the caller's stream. A repeated write can
-                # only clear the same tag, and the next consumer sees both halves.
+                # Each chunk uses the caller's stream. A repeated write can
+                # only clear the same tag, and the next consumer sees all chunks.
                 for start in range(0, num_tokens, _BATCH_INVALIDATE_MAX_WRITES):
                     stop = min(start + _BATCH_INVALIDATE_MAX_WRITES, num_tokens)
                     invalidate_written_slots_batched[grid](
@@ -520,12 +518,19 @@ class HiSparseNPUOps:
         table_tiles = groups * hot_tiles
         search_steps = num_tokens.bit_length()
         # Direct invalidation scans the Hot tiles for each write. Sorting
-        # instead searches once per state and Hot tile. Keep a margin for
-        # sorting and cap the three int64 buffers before launching it.
+        # instead searches once per state and Hot tile. On arch22, avoid the
+        # massive 3D invalidate_kernel grid (which takes hundreds of ms above
+        # 64 tokens) and pin STEPS to avoid runtime JIT recompiles per chunk
+        # length since UNROLL_SEARCH is disabled.
         direct_tiles = num_tokens * table_tiles
         search_probes = num_state_rows * table_tiles * search_steps
         sort_buffer_bytes = 3 * num_tokens * torch.int64.itemsize
-        if direct_tiles >= 2 * search_probes + _SORT_MIN_DIRECT_TILES and sort_buffer_bytes <= _SORT_BUFFER_LIMIT_BYTES:
+        use_sorted = sort_buffer_bytes <= _SORT_BUFFER_LIMIT_BYTES and (
+            not is_950() or direct_tiles >= 2 * search_probes + _SORT_MIN_DIRECT_TILES
+        )
+        if use_sorted:
+            if not is_950() and search_steps < _ARCH22_SORTED_SEARCH_STEPS:
+                search_steps = _ARCH22_SORTED_SEARCH_STEPS
             keys = torch.empty((num_tokens,), dtype=torch.int64, device=device)
             sorted_keys = torch.empty_like(keys)
             order = torch.empty_like(keys)

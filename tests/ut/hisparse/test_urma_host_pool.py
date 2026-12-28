@@ -31,6 +31,8 @@ def local_pool(monkeypatch):
     monkeypatch.setattr(runtime.HiSparseHostPool, "allocate", unwrap(runtime.HiSparseHostPool.allocate))
     monkeypatch.setattr(runtime, "allocate_pinned_host_pool", unwrap(runtime.allocate_pinned_host_pool))
     monkeypatch.setattr(core_backend, "get_hisparse_backend", AscendHiSparseBackend)
+    # runtime.py binds the name directly; Core's original path needs it too on CPU.
+    monkeypatch.setattr(runtime, "get_hisparse_backend", AscendHiSparseBackend)
     monkeypatch.setattr(config, "get_current_vllm_config_or_none", lambda: cfg)
     # Isolate the cached mode while the worker capabilities are mocked.
     monkeypatch.setattr(urma_group, "_select_urma_mode", unwrap(urma_group._select_urma_mode))

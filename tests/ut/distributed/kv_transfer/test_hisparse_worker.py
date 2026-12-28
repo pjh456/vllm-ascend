@@ -134,8 +134,8 @@ def test_host_mirror_ineligible_forward_keeps_connector_finish(monkeypatch, reas
     current_stream.assert_not_called()
 
 
-@pytest.mark.parametrize("shared", [False, True])
-def test_finish_previous_step_orders_local_wait_before_shared_broadcast(monkeypatch, shared):
+@pytest.mark.parametrize("shared,multi_writer", [(False, False), (True, False), (True, True)])
+def test_finish_previous_step_orders_local_wait_before_shared_broadcast(monkeypatch, shared, multi_writer):
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker
 
     from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
@@ -143,19 +143,33 @@ def test_finish_previous_step_orders_local_wait_before_shared_broadcast(monkeypa
     calls: list[object] = []
     stream = NS(wait_event=lambda event: calls.append(("wait", event)))
     monkeypatch.setattr(torch.accelerator, "current_stream", lambda: stream)
-    group = NS(broadcast=lambda tensor, src: calls.append(("broadcast", tensor, src)))
+    group = NS(
+        world_size=8,
+        device_group="dev-pg",
+        broadcast=lambda tensor, src: calls.append(("broadcast", tensor, src)),
+    )
     monkeypatch.setattr(worker, "get_tp_group", lambda: group)
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_reduce",
+        lambda tensor, group=None: calls.append(("all_reduce", tensor, group)),
+    )
     monkeypatch.setattr(worker.HiSparseConnectorWorker, "_finish_previous_step", lambda self: calls.append("finish"))
 
     state = AscendHiSparseConnectorWorker.__new__(AscendHiSparseConnectorWorker)
     state.host_write_event = object()
     state.shared_host_region = object() if shared else None
+    state._shared_multi_writer = multi_writer
     state._host_write_sync = object() if shared else None
     state._finish_previous_step()
 
     expected: list[object] = ["finish"]
     if shared:
-        expected += [("wait", state.host_write_event), ("broadcast", state._host_write_sync, 0)]
+        expected.append(("wait", state.host_write_event))
+        if multi_writer:
+            expected.append(("all_reduce", state._host_write_sync, "dev-pg"))
+        else:
+            expected.append(("broadcast", state._host_write_sync, 0))
     assert calls == expected
 
 
@@ -405,3 +419,68 @@ def test_async_restore_propagates_submission_failure():
     worker._restore_futures = deque([failed])
     with pytest.raises(RuntimeError, match="restore failed"):
         worker.take_transfer_updates()
+
+
+def test_hisparse_connector_protects_prefix_cached_gpu_blocks(monkeypatch):
+    from vllm.v1.core.kv_cache_utils import FreeKVCacheBlockQueue, KVCacheBlock
+
+    from vllm_ascend.hisparse.connector import CoreHiSparseConnector, HiSparseConnector
+
+    blocks = [KVCacheBlock(block_id=i) for i in range(6)]
+    queue = FreeKVCacheBlockQueue(blocks)
+    # Allocate b0..b3: b0/b1 are cached Mamba/Indexer blocks, b2/b3 are unpinned resident pages.
+    allocated = queue.popleft_n(4)
+    for blk in allocated:
+        blk.ref_cnt = 1
+    allocated[0].block_hash = b"mamba-0"
+    allocated[1].block_hash = b"idx-0"
+    # Return cached blocks to tail (LRU) first, just like Mamba boundary state freed early.
+    allocated[0].ref_cnt = 0
+    allocated[1].ref_cnt = 0
+    queue.append_n([allocated[0], allocated[1]])
+
+    pool = NS(
+        enable_caching=True,
+        free_block_queue=queue,
+        _reuse_watchers={},
+        unpin_blocks=lambda blks, cb: None,
+        get_num_uncached_free_blocks=lambda limit: 0,
+    )
+    owners = {allocated[2].block_id: (("req-running", 0),)}
+    coordinator = NS(resident_managers=(object(),), gpu_pool=pool, _owners=owners)
+    connector = HiSparseConnector.__new__(HiSparseConnector)
+    connector.connector_scheduler = NS(coordinator=coordinator)
+    monkeypatch.setattr(CoreHiSparseConnector, "bind_kv_cache_manager", lambda self, mgr: None)
+
+    connector.bind_kv_cache_manager(object())
+    assert getattr(pool, "_hisparse_prefix_cache_protected", False) is True
+
+    # Unpinning running requests' resident blocks inserts them before cached blocks.
+    evicted = []
+    pool.unpin_blocks([allocated[2], allocated[3]], lambda blk: evicted.append(blk.block_id))
+    assert allocated[2].ref_cnt == 0 and allocated[3].ref_cnt == 0
+    assert allocated[2].block_id in pool._reuse_watchers
+    assert allocated[3].block_id in pool._reuse_watchers
+
+    # get_num_uncached_free_blocks stops at active running owners (b2) and cached blocks.
+    assert pool.get_num_uncached_free_blocks(10) == 2  # only untouched b4, b5
+
+    # Popping 4 blocks takes b4, b5 (unused), then b2, b3 (unpinned resident) — keeping b0, b1 cached!
+    popped = queue.popleft_n(4)
+    assert [b.block_id for b in popped] == [4, 5, 2, 3]
+    remaining = queue.get_all_free_blocks()
+    assert [b.block_id for b in remaining] == [0, 1]
+    assert queue._cached_head is allocated[0]
+
+    # When prefix caching is disabled, gpu_pool is left untouched.
+    pool_no_pc = NS(
+        enable_caching=False,
+        free_block_queue=FreeKVCacheBlockQueue([]),
+        _reuse_watchers={},
+        unpin_blocks=lambda blks, cb: None,
+    )
+    coord_no_pc = NS(resident_managers=(object(),), gpu_pool=pool_no_pc)
+    connector2 = HiSparseConnector.__new__(HiSparseConnector)
+    connector2.connector_scheduler = NS(coordinator=coord_no_pc)
+    connector2.bind_kv_cache_manager(object())
+    assert getattr(pool_no_pc, "_hisparse_prefix_cache_protected", False) is False

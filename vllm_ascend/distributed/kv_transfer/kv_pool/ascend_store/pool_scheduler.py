@@ -973,8 +973,15 @@ class KVPoolScheduler(BaseKVPoolScheduler):
     ) -> None:
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
         self._failed_external_load_req_ids: set[str] = set()
+        host_group_ids = (
+            {i for i, g in enumerate(kv_cache_config.kv_cache_groups) if getattr(g, "host_resident", False)}
+            if kv_cache_config is not None
+            else set()
+        )
         self._in_flight_save_blocks = InFlightSaveBlockTracker(
-            vllm_config.parallel_config.world_size, self.swa_group_ids
+            vllm_config.parallel_config.world_size,
+            self.swa_group_ids,
+            host_group_ids=host_group_ids,
         )
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:

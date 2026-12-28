@@ -699,10 +699,20 @@ def preserve_qsa_pd_indexer_pages(
 
 
 def validate_qsa_c8_hisparse_transfer(vllm_config: VllmConfig) -> None:
-    """C8 QSA supports colocated HiSparseConnector or Decode-side Mooncake MemFabric Pull."""
+    """C8 QSA supports colocated HiSparse (+ optional AscendStore L2) or Decode-side Mooncake MemFabric Pull."""
     transfer = getattr(vllm_config, "kv_transfer_config", None)
     if transfer is not None and transfer.kv_connector == "HiSparseConnector" and transfer.kv_role == "kv_both":
         return
+    if transfer is not None and transfer.kv_connector == "MultiConnector" and transfer.kv_role == "kv_both":
+        children = transfer.kv_connector_extra_config.get("connectors", ())
+        both = {child.get("kv_connector"): child for child in children if child.get("kv_role") == "kv_both"}
+        store = both.get("AscendStoreConnector", {}).get("kv_connector_extra_config") or {}
+        if (
+            len(children) == 2
+            and set(both) == {"HiSparseConnector", "AscendStoreConnector"}
+            and not store.get("use_layerwise", False)
+        ):
+            return
     if transfer is not None and transfer.kv_connector == "MultiConnector" and transfer.kv_role == "kv_consumer":
         children = transfer.kv_connector_extra_config.get("connectors", ())
         consumer = {child.get("kv_connector"): child for child in children if child.get("kv_role") == "kv_consumer"}

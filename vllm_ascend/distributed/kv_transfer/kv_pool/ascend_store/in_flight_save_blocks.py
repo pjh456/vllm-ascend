@@ -11,8 +11,14 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import Re
 class InFlightSaveBlockTracker:
     """Keep bulk-save source blocks alive until every worker reports completion."""
 
-    def __init__(self, expected_worker_count: int, swa_group_ids: set[int] | None = None) -> None:
+    def __init__(
+        self,
+        expected_worker_count: int,
+        swa_group_ids: set[int] | None = None,
+        host_group_ids: set[int] | None = None,
+    ) -> None:
         self.swa_group_ids = swa_group_ids or set()
+        self.host_group_ids = host_group_ids or set()
         self.expected_worker_count = expected_worker_count
         self.sending_blocks: dict[int, list[int]] = {}
         self.sending_events: dict[int, int] = {}
@@ -30,11 +36,15 @@ class InFlightSaveBlockTracker:
             assert req_meta.event_id in self.sending_events
             return
 
-        block_ids = [put.block_id for put in req_meta.boundary_puts or []]
+        # Host-resident HiSparse blocks live in Core's host block pool, not the
+        # device BlockPool, and wait_for_save joins host PUTs synchronously.
+        block_ids = [put.block_id for put in req_meta.boundary_puts or [] if put.group_id not in self.host_group_ids]
         assert all(block_id > 0 for block_id in block_ids), "Null block cannot back a boundary save"
         # A boundary-only job reads its explicit sources, not the ordinary table.
         if req_meta.token_len_chunk > 0:
             for group_id in self.swa_group_ids:
+                if group_id in self.host_group_ids:
+                    continue
                 if group_id < len(req_meta.block_ids_by_group):
                     block_ids.extend(block for block in req_meta.block_ids_by_group[group_id] if block != NULL_BLOCK_ID)
         block_ids = list(dict.fromkeys(block_ids))

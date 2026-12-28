@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm_ascend import envs
 from vllm_ascend.hisparse import host_pool
 
 
@@ -368,3 +369,130 @@ def test_hisparse_pd_requires_hisparse_before_mooncake(config):
     config.kv_transfer_config.kv_connector_extra_config["connectors"].reverse()
     with pytest.raises(ValueError, match="must precede MooncakeConnectorV2"):
         host_pool.validate_hisparse_pd_order(config)
+
+
+@pytest.mark.usefixtures("core_hisparse_backend")
+def test_gqa_kv_head_replica_dedup_eligibility_and_allocation(monkeypatch, core_hisparse_backend):
+    import vllm.distributed as distributed
+    from vllm.config import KVTransferConfig
+    from vllm.v1.hisparse import runtime
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MLAAttentionSpec
+
+    from vllm_ascend.hisparse.backend import AscendHiSparseBackend
+    from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager, _kv_head_replica_size, _KVHeadReplicaGroup
+
+    def make_vllm_cfg(tp=8, total_kv=2, pcp=1, dcp=1, transfer_backend="memfabric", pd=False):
+        if pd:
+            transfer = KVTransferConfig(
+                kv_connector="MultiConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={
+                    "connectors": [
+                        {
+                            "kv_connector": "HiSparseConnector",
+                            "kv_connector_extra_config": {"transfer_backend": "memfabric"},
+                        },
+                        {
+                            "kv_connector": "MooncakeConnectorV2",
+                            "kv_role": "kv_consumer",
+                            "kv_connector_extra_config": {"transfer_backend": "memfabric"},
+                        },
+                    ]
+                },
+            )
+        else:
+            transfer = KVTransferConfig(
+                kv_connector="HiSparseConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={"transfer_backend": transfer_backend},
+            )
+        return NS(
+            kv_transfer_config=transfer,
+            attention_config=NS(hisparse_config=None),
+            parallel_config=NS(
+                tensor_parallel_size=tp,
+                prefill_context_parallel_size=pcp,
+                decode_context_parallel_size=dcp,
+            ),
+            model_config=NS(get_total_num_kv_heads=lambda: total_kv),
+        )
+
+    gqa_spec = AttentionSpec(block_size=128, num_kv_heads=1, head_size=256, dtype=torch.bfloat16)
+    gqa_group = NS(host_resident=True, kv_cache_specs={"qsa.0": gqa_spec, "draft.0": gqa_spec})
+    kv_cfg = KVCacheConfig(
+        num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[gqa_group], hisparse_shared_host_pool=False
+    )
+
+    monkeypatch.setattr(envs, "VLLM_ASCEND_HISPARSE_DEDUP_KV_HEAD_HOST", "1")
+    assert _kv_head_replica_size(make_vllm_cfg(tp=8, total_kv=2), kv_cfg) == 4
+    assert _kv_head_replica_size(make_vllm_cfg(tp=4, total_kv=2), kv_cfg) == 2
+    assert _kv_head_replica_size(make_vllm_cfg(tp=8, total_kv=8), kv_cfg) == 1
+    assert _kv_head_replica_size(make_vllm_cfg(tp=8, total_kv=2, pcp=2), kv_cfg) == 1
+    assert _kv_head_replica_size(make_vllm_cfg(tp=8, total_kv=2, dcp=2), kv_cfg) == 1
+    assert _kv_head_replica_size(make_vllm_cfg(tp=8, total_kv=2, transfer_backend="acl"), kv_cfg) == 1
+    assert _kv_head_replica_size(make_vllm_cfg(tp=8, total_kv=2, pd=True), kv_cfg) == 1
+    mla_spec = MLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=256, dtype=torch.bfloat16)
+    mla_cfg = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[NS(host_resident=True, kv_cache_specs={"mla.0": mla_spec})],
+        hisparse_shared_host_pool=False,
+    )
+    assert _kv_head_replica_size(make_vllm_cfg(tp=8, total_kv=2), mla_cfg) == 1
+    monkeypatch.setattr(envs, "VLLM_ASCEND_HISPARSE_DEDUP_KV_HEAD_HOST", "0")
+    assert _kv_head_replica_size(make_vllm_cfg(tp=8, total_kv=2), kv_cfg) == 1
+    monkeypatch.setattr(envs, "VLLM_ASCEND_HISPARSE_DEDUP_KV_HEAD_HOST", "1")
+
+    # Verify _KVHeadReplicaGroup port uniqueness, subgroup routing, and writer assignment across TP=8.
+    monkeypatch.setattr(core_hisparse_backend, "get_hisparse_backend", lambda: AscendHiSparseBackend())
+    monkeypatch.setattr(runtime.HiSparseHostPool, "allocate", runtime.HiSparseHostPool.allocate)
+    monkeypatch.setattr(runtime, "allocate_pinned_host_pool", runtime.allocate_pinned_host_pool)
+    host_pool.install()
+
+    vllm_cfg = make_vllm_cfg(tp=8, total_kv=2)
+    allocated_groups = []
+    for tp_rank in range(8):
+        backing = torch.zeros((256,), dtype=torch.int8)
+        backing._hisparse_registration = NS(tensor=backing, nbytes=256)
+        region = NS(base_tensor=backing)
+        tp_group = NS(rank_in_group=tp_rank, world_size=8, cpu_group="cpu-pg")
+        monkeypatch.setattr(distributed, "get_tp_group", lambda g=tp_group: g)
+
+        def fake_shared(sizes, *, group, _r=region, _rank=tp_rank):
+            assert sizes == [64]
+            assert isinstance(group, _KVHeadReplicaGroup)
+            allocated_groups.append((_rank, group.group_index, group.rank_in_group, group.world_size, group.num_groups))
+            return _r
+
+        monkeypatch.setattr(host_pool, "MemFabricSharedHostRegion", fake_shared)
+        pool = runtime.HiSparseHostPool(vllm_cfg, kv_cfg)
+        pool.allocate(64)
+        mgr = AscendHiSparseOffloadManager.from_host_pool(pool)
+        assert mgr.shared_region is pool.shared_region is region
+        assert mgr.num_host_writers == 2
+        assert mgr.is_host_writer is (tp_rank in (0, 4))
+
+    assert allocated_groups == [
+        (0, 0, 0, 4, 2),
+        (1, 0, 1, 4, 2),
+        (2, 0, 2, 4, 2),
+        (3, 0, 3, 4, 2),
+        (4, 1, 0, 4, 2),
+        (5, 1, 1, 4, 2),
+        (6, 1, 2, 4, 2),
+        (7, 1, 3, 4, 2),
+    ]
+
+    # Verify _KVHeadReplicaGroup.allocate_port produces distinct ports and routes per subgroup.
+    saved_ports = {}
+
+    def fake_bcast(obj, src=0):
+        if obj is not None:
+            saved_ports["ports"] = obj
+        return saved_ports["ports"]
+
+    g_r0 = _KVHeadReplicaGroup(NS(rank_in_group=0, world_size=8, broadcast_object=fake_bcast), 4)
+    g_r5 = _KVHeadReplicaGroup(NS(rank_in_group=5, world_size=8, broadcast_object=fake_bcast), 4)
+    p0 = g_r0.allocate_port()
+    p1 = g_r5.allocate_port()
+    assert p0 != p1 and p0 > 0 and p1 > 0

@@ -97,7 +97,7 @@ class LookupKeyClient:
             zmq.REQ,  # type: ignore[attr-defined]
             bind=False,
         )
-        self.socket.setsockopt(zmq.RCVTIMEO, 1000)  # type: ignore[attr-defined]
+        self.socket.setsockopt(zmq.RCVTIMEO, 10000)  # type: ignore[attr-defined]
         self._closed = False
 
     def lookup(
