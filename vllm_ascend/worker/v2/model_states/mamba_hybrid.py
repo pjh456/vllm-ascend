@@ -70,6 +70,22 @@ _COPY_BLOCK_SIZE = 1024
 _PREPROCESS_BLOCK_SIZE = 256
 
 
+class _AscendMambaHybridAttnMetadata(MambaHybridAttnMetadata):
+    """Cache the per-step ``is_prefilling[:num_reqs]`` slice across KV cache groups."""
+
+    def get_extra_common_attn_kwargs(self, kv_cache_group_id: int, num_reqs: int) -> dict[str, Any]:
+        cached = self.__dict__.get("_is_prefilling_view")
+        if cached is None or cached[0] is not self.is_prefilling or cached[1] != num_reqs:
+            view = self.is_prefilling if self.is_prefilling.shape[0] == num_reqs else self.is_prefilling[:num_reqs]
+            cached = (self.is_prefilling, num_reqs, view)
+            self.__dict__["_is_prefilling_view"] = cached
+        kwargs: dict[str, Any] = {"is_prefilling": cached[2]}
+        ckpts_by_group = getattr(self, "mamba_prefill_checkpoints", None)
+        if ckpts_by_group is not None and (ckpts := ckpts_by_group.get(kv_cache_group_id)) is not None:
+            kwargs["mamba_prefill_checkpoints"] = ckpts
+        return kwargs
+
+
 def _partition_gdn_groups(attn_groups: list[list[AttentionGroup]]):
     """Keep one full build per compatible GDN spec and preserve cache-group indices."""
     leaders: dict[tuple[KVCacheSpec, type[AscendGDNAttentionMetadataBuilder]], tuple[str, GDNGraphStateUpdater]] = {}
@@ -592,12 +608,29 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
 
         if self.mamba_prefix_caching:
             mamba_group_ids, _ = self._get_mamba_group_info(kv_cache_config)
-            aligned_builders = [
-                (group_idx, builder)
-                for group_idx, group_id in enumerate(mamba_group_ids)
-                for group in groups_with_metadata_builders(attn_groups[group_id])
-                if hasattr(builder := group.get_metadata_builder(0), "mamba_aligned_state_indices")
-            ]
+            mamba_group_ids_key = tuple(mamba_group_ids)
+            aligned_cache = getattr(self, "_mamba_aligned_builders_cache", None)
+            if (
+                aligned_cache is not None
+                and aligned_cache[0] is attn_groups
+                and aligned_cache[1] == len(attn_groups)
+                and aligned_cache[2] == mamba_group_ids_key
+            ):
+                aligned_builders = aligned_cache[3]
+            else:
+                aligned_builders = [
+                    (group_idx, builder)
+                    for group_idx, group_id in enumerate(mamba_group_ids)
+                    for group in groups_with_metadata_builders(attn_groups[group_id])
+                    if hasattr(builder := group.get_metadata_builder(0), "mamba_aligned_state_indices")
+                ]
+                if hasattr(self, "__dict__"):
+                    self._mamba_aligned_builders_cache = (
+                        attn_groups,
+                        len(attn_groups),
+                        mamba_group_ids_key,
+                        aligned_builders,
+                    )
             if aligned_builders:
                 ctx = self._ensure_align_ctx(kv_cache_config, mamba_group_ids, block_tables)
                 indices = ctx.compute_aligned_state_indices(input_batch.seq_lens, num_reqs)
@@ -605,7 +638,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 for group_idx, builder in aligned_builders:
                     builder.mamba_aligned_state_indices = index_views[group_idx]
 
-        model_specific_metadata = MambaHybridAttnMetadata(
+        model_specific_metadata = _AscendMambaHybridAttnMetadata(
             is_prefilling=is_prefilling,
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
@@ -618,7 +651,17 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             max_query_len = input_batch.num_scheduled_tokens.max().item()
         build_groups, followers = attn_groups, []
         if pcp_context is None and len(attn_groups) > 1:
-            build_groups, followers = _partition_gdn_groups(attn_groups)
+            partition_cache = getattr(self, "_gdn_partition_cache", None)
+            if (
+                partition_cache is not None
+                and partition_cache[0] is attn_groups
+                and partition_cache[1] == len(attn_groups)
+            ):
+                build_groups, followers = partition_cache[2], partition_cache[3]
+            else:
+                build_groups, followers = _partition_gdn_groups(attn_groups)
+                if hasattr(self, "__dict__"):
+                    self._gdn_partition_cache = (attn_groups, len(attn_groups), build_groups, followers)
 
         pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None
         if followers:

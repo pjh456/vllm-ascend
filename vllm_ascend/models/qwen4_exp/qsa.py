@@ -55,7 +55,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, AttentionImplBase, CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
-from vllm.v1.attention.backends.utils import split_decodes_and_prefills
+from vllm.v1.attention.backends.utils import PAD_SLOT_ID, split_decodes_and_prefills
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, KVQuantMode, MLAAttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -1546,6 +1546,21 @@ def _resolve_union_config(
     return candidate_slots, gbsa_metadata_config
 
 
+def _prepare_qsa_lengths_torch(
+    seq_lens: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    compressed_lengths: torch.Tensor,
+    residual_lengths: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    rows: int,
+    compress_ratio: int,
+) -> None:
+    requests = seq_lens.shape[0]
+    torch.div(seq_lens, compress_ratio, rounding_mode="floor", out=compressed_lengths[:requests])
+    torch.remainder(seq_lens, compress_ratio, out=residual_lengths[:requests])
+    torch.clamp(query_start_loc[: requests + 1], max=rows, out=cu_seqlens_q[: requests + 1])
+
+
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
     supports_idle_dp_metadata = True
 
@@ -1653,16 +1668,14 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                 int(layer.indexer.compress_ratio),
             )
         else:
-            # Metadata is prepared before graph replay. Keep persistent buffers
-            # and the same integer semantics when the optional fused op is absent.
-            lengths = compressed_metadata.seq_lens[:requests]
-            ratio = int(layer.indexer.compress_ratio)
-            torch.div(lengths, ratio, rounding_mode="floor", out=buffers["compressed_lengths"][:requests])
-            torch.remainder(lengths, ratio, out=buffers["residual_lengths"][:requests])
-            torch.clamp(
-                compressed_metadata.query_start_loc[: requests + 1],
-                max=rows,
-                out=buffers["cu_seqlens_q"][: requests + 1],
+            _prepare_qsa_lengths_torch(
+                compressed_metadata.seq_lens,
+                compressed_metadata.query_start_loc,
+                buffers["compressed_lengths"],
+                buffers["residual_lengths"],
+                buffers["cu_seqlens_q"],
+                rows,
+                int(layer.indexer.compress_ratio),
             )
         compressed_metadata.qsa_num_live_tokens = rows
         compressed_metadata.qsa_compressed_lengths = buffers["compressed_lengths"]
@@ -2329,8 +2342,57 @@ _QSA_METADATA_HAS_COMMON_SLOT_MAPPING = any(
 
 
 class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
-    # The upstream in-place draft updater uses CUDA Triton intrinsics.
+    """Build batched QSA indexer metadata and refresh draft rows in place."""
+
+    # The upstream in-place draft updater uses CUDA Triton intrinsics; opt in
+    # explicitly per draft builder via configure_draft_decode_metadata_update.
     supports_draft_decode_metadata_update = False
+    _draft_row_indices: torch.Tensor | None = None
+    # Last (inputs, result) of build()'s decode/prefill split, shared across
+    # all QSA indexer cache groups within a step (ported from vllm#74290).
+    _split_memo: tuple[Any, tuple[int, int, int, int, int]] | None = None
+
+    @classmethod
+    def _compute_decode_prefill_split(
+        cls, common: CommonAttentionMetadata, threshold: int
+    ) -> tuple[int, int, int, int, int]:
+        qsl_cpu = common.query_start_loc_cpu
+        rows = common.num_actual_tokens
+        memo_key = None
+        if qsl_cpu.device.type == "cpu" and qsl_cpu.dim() == 1:
+            memo_key = (
+                common.num_reqs,
+                rows,
+                common.max_query_len,
+                threshold,
+                qsl_cpu.dtype,
+                tuple(qsl_cpu.tolist()),
+            )
+        memo = cls._split_memo
+        if memo_key is not None and memo is not None and memo[0] == memo_key:
+            return memo[1]
+
+        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = split_decodes_and_prefills(
+            common, decode_threshold=threshold, require_uniform=True
+        )
+        decode_query_len = 0
+        if num_decodes:
+            decode_lens = qsl_cpu[: num_decodes + 1].diff()
+            active_lens = decode_lens[decode_lens > 0]
+            if active_lens.numel():
+                decode_query_len = int(active_lens[0])
+                assert torch.all(active_lens == decode_query_len)
+        result = (num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens, decode_query_len)
+        if memo_key is not None:
+            cls._split_memo = (memo_key, result)
+        return result
+
+    def configure_draft_decode_metadata_update(self, enabled: bool) -> None:
+        if enabled and self._draft_row_indices is None:
+            # Single-query decode has at most one token and one compression
+            # work item per request. Allocate before any draft graph capture.
+            self._draft_row_indices = torch.arange(self.request_capacity, dtype=torch.int32, device=self.device)
+        self.supports_draft_decode_metadata_update = enabled
 
     def build(
         self, common_prefix_len: int, common_attn_metadata: CommonAttentionMetadata, fast_build: bool = False
@@ -2339,27 +2401,28 @@ class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
         # Honor the HiSparse metadata dispatch selected by the model state.
         use_triton_indexer = _qsa_use_triton_indexer.get()
         if (
-            use_triton_indexer
+            self.supports_draft_decode_metadata_update
+            or use_triton_indexer
             or not HAS_TRITON
             or common.query_start_loc.device.type != "npu"
             or common._token_to_req_indices_cache is not None
         ):
-            return super().build(common_prefix_len, common, fast_build)
+            metadata = super().build(common_prefix_len, common, fast_build)
+            if self.supports_draft_decode_metadata_update and not self.is_circular_buffer and self.compress_ratio != 1:
+                metadata.ascend_draft_slot_mapping = common.slot_mapping  # type: ignore[attr-defined]
+            return metadata
 
         threshold = self.reorder_batch_threshold
         assert threshold is not None
-        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = split_decodes_and_prefills(
-            common, decode_threshold=threshold, require_uniform=True
-        )
+        (
+            num_decodes,
+            num_prefills,
+            num_decode_tokens,
+            num_prefill_tokens,
+            decode_query_len,
+        ) = self._compute_decode_prefill_split(common, threshold)
         assert num_decodes + num_prefills == common.num_reqs
         assert num_decode_tokens + num_prefill_tokens == common.num_actual_tokens
-        decode_query_len = 0
-        if num_decodes:
-            decode_lens = common.query_start_loc_cpu[: num_decodes + 1].diff()
-            active_lens = decode_lens[decode_lens > 0]
-            if active_lens.numel():
-                decode_query_len = int(active_lens[0])
-                assert torch.all(active_lens == decode_query_len)
 
         rows = common.num_actual_tokens
         ring_size = self.kv_cache_spec.block_size if self.is_circular_buffer else 0
@@ -2416,6 +2479,69 @@ class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
             **upstream_fields,
         )
 
+    def update_draft_decode_metadata(self, metadata: qsa_indexer.QSAIndexerMetadata) -> None:
+        """Update fixed-shape draft rows without reading the live count on the host."""
+        num_tokens = metadata.num_actual_tokens
+        if num_tokens == 0:
+            return
+        # The draft runner packs one query per live request, then zero-query padding.
+        assert metadata.max_query_len == 1
+        assert num_tokens <= metadata.seq_lens.numel()
+        live_tokens = metadata.query_start_loc[-1]
+        row_indices = self._draft_row_indices
+        assert row_indices is not None
+        # FULL replay advances every captured row, including padding. Keep those
+        # lengths at zero so prepared QSA schedules cannot treat padding as KV.
+        request_rows = row_indices[: metadata.seq_lens.numel()]
+        metadata.seq_lens.masked_fill_(request_rows >= live_tokens, 0)
+        rows = row_indices[:num_tokens]
+        live = rows < live_tokens
+        metadata.token_to_req.copy_(torch.where(live, rows, 0))
+        positions = metadata.logical_positions
+        positions.copy_(torch.where(live, metadata.seq_lens[:num_tokens] - 1, -1))
+        ratio = self.compress_ratio
+        metadata.visible_blocks.copy_(((positions + 1) // ratio).clamp_min_(0))
+
+        if self.is_circular_buffer:
+            qsa_indexer.circular_qsa_slot_mapping(
+                metadata.block_table,
+                metadata.token_to_req,
+                positions,
+                self.kv_cache_spec.block_size,
+                out=metadata.slot_mapping,
+            )
+        elif ratio != 1:
+            qsa_indexer.compressed_qsa_slot_mapping(
+                metadata.block_table,
+                metadata.token_to_req,
+                positions,
+                self.storage_block_size,
+                ratio,
+                out=metadata.slot_mapping,
+            )
+            runner_slots = metadata.ascend_draft_slot_mapping  # type: ignore[attr-defined]
+            assert runner_slots.shape[0] >= num_tokens, "QSA draft slot mapping is shorter than the draft token count"
+            metadata.slot_mapping.masked_fill_(runner_slots[:num_tokens] < 0, PAD_SLOT_ID)
+            work = metadata.k_work_metadata
+            # Each live one-token query gets one work item. The buffer can hold extra rows,
+            # so clear every inactive row when the live batch changes.
+            work_rows = row_indices[: work.shape[0]]
+            active = work_rows < live_tokens
+            work[:, 0].copy_(torch.where(active, work_rows, -1))
+            work[:, 1].copy_(torch.where(active, 0, -1))
+
+            compressed_lengths = getattr(metadata, "qsa_compressed_lengths", None)
+            if compressed_lengths is not None:
+                _prepare_qsa_lengths_torch(
+                    metadata.seq_lens,
+                    metadata.query_start_loc,
+                    compressed_lengths,
+                    metadata.qsa_residual_lengths,  # type: ignore[attr-defined]
+                    metadata.qsa_cu_seqlens_q,  # type: ignore[attr-defined]
+                    metadata.qsa_num_live_tokens,  # type: ignore[attr-defined]
+                    ratio,
+                )
+
 
 # Both the default side-cache backend and the 512-token compressed backend
 # inherit this builder. Keep their backend identities and page geometry.
@@ -2423,6 +2549,9 @@ QSAIndexerBackend.get_builder_cls = staticmethod(lambda: AscendQSAStateMetadataB
 
 
 class AscendPCPQSAIndexerMetadataBuilder(AscendQSAStateMetadataBuilder):
+    # PCP builds separate read and write metadata on the Ascend rebuild path.
+    supports_draft_decode_metadata_update = False
+
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         local_config = copy(vllm_config)
         local_config.scheduler_config = copy(vllm_config.scheduler_config)

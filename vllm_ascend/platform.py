@@ -1780,6 +1780,7 @@ def _setup_compile_backend(
                 "vllm::qwen_gdn_attention_core_norm_with_output",
                 "vllm::qwen_gdn_packed_attention_core_norm_scatter_with_output",
                 "vllm::qwen_gdn_packed_attention_core_norm_with_output",
+                "vllm::qwen4_exp_record_mtp_hidden",
                 "vllm::step5_sparse_attention_forward",
             ]
         )
