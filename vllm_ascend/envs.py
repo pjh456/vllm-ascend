@@ -114,6 +114,18 @@ env_variables: dict[str, Callable[[], Any]] = {
     # is enabled. Default: 0 (device-wide). Valid values: 0 or 1.
     # This configuration is not sensitive.
     "VLLM_ASCEND_KV_POOL_QUANT_STREAM_SYNC": lambda: _strict_binary_env("VLLM_ASCEND_KV_POOL_QUANT_STREAM_SYNC"),
+    # Fused HC combine+mix dispatch mode for Qwen4Exp TextGatedResidual:
+    # "off", "prefill" (or "eager"), or "all" (or "1"/"true"/"yes"/"on").
+    "VLLM_ASCEND_HC_FUSED_COMBINE": lambda: os.getenv("VLLM_ASCEND_HC_FUSED_COMBINE", "off"),
+    # Enable the TileLang HC fused combine+mix kernel unless set to
+    # "0"/"false"/"no"/"off"/"disable"/"disabled".
+    "VLLM_ASCEND_HC_TILELANG": lambda: os.getenv("VLLM_ASCEND_HC_TILELANG", "1"),
+    # Disable the TileLang HC kernel entirely for truthy values
+    # ("1"/"true"/"yes"/"on").
+    "VLLM_ASCEND_HC_TILELANG_DISABLE": lambda: os.getenv("VLLM_ASCEND_HC_TILELANG_DISABLE", "0"),
+    # Disallow lazy TileLang kernel compilation at runtime for truthy values
+    # ("1"/"true"/"yes"/"on"); precompile during warmup instead.
+    "VLLM_ASCEND_HC_TILELANG_NO_RUNTIME_COMPILE": lambda: os.getenv("VLLM_ASCEND_HC_TILELANG_NO_RUNTIME_COMPILE", "0"),
 }
 
 # end-env-vars-definition
