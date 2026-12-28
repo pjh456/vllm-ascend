@@ -26,6 +26,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_str,
     get_block_hashes,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_quant import q8_keys
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_quant_bridge import try_bridge
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database import (
     ChunkedTokenDatabase,
 )
@@ -401,6 +403,13 @@ class KVTransferThread(threading.Thread):
         except Exception:
             pass
 
+    def _pool_quant(self):
+        try:
+            return try_bridge(self.m_store)
+        except Exception:
+            logger.exception("pool_quant bridge init failed")
+            return None
+
     def _initialize_for_transfer(self) -> bool:
         self._set_os_thread_name()
         self.m_store.set_device()
@@ -455,7 +464,7 @@ class KVTransferThread(threading.Thread):
         :return: A bool list where True means the key exists in store.
         """
         try:
-            res = self.m_store.exists(keys)  # type: ignore[assignment]
+            res = self.m_store.exists(q8_keys(keys))  # type: ignore[assignment]
             exists_list = [False] * len(keys)
             for index, value in enumerate(res):  # type: ignore[arg-type]
                 exists_list[index] = value == 1
@@ -864,6 +873,19 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             self.request_queue.task_done()
             return
 
+        if not getattr(self, "_pq_dispatch_logged", None):
+            self._pq_dispatch_logged: set[str] = set()
+        _t = type(req_meta).__name__
+        if _t not in self._pq_dispatch_logged:
+            self._pq_dispatch_logged.add(_t)
+            _rid = getattr(req_meta, "req_id", None)
+            logger.debug(
+                "pool_quant[dispatch]: _handle_request got %s req_id=%s tracked=%s",
+                _t,
+                _rid,
+                _rid in self.stored_requests if _rid is not None else "-",
+            )
+
         if self.worker is not None and getattr(self.worker, "tp_mismatch", False):
             req_id = req_meta.req_id
             tracked_request = self.is_live_store_job(req_meta)
@@ -893,6 +915,13 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         try:
             tracked_request = self.is_live_store_job(req_meta)
             if not tracked_request:
+                if not getattr(self, "_pq_drop_logged", False):
+                    self._pq_drop_logged = True
+                    logger.debug(
+                        "pool_quant[dispatch]: untracked request dropped type=%s req_id=%s",
+                        type(req_meta).__name__,
+                        req_id,
+                    )
                 return
             # Only explicit success may advance the saved offset; failures return False.
             succeeded = self._handle_stored_request(req_meta)
@@ -946,7 +975,11 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         # Boundary keys belong to the same conversation as normal saves,
         # so keep session affinity for their placement as well.
         session_ids = [req_meta.affinity_session_id] * len(keys)
-        result = self.m_store.put(keys, adds, sizes, session_ids)
+        pool_quant = self._pool_quant()
+        if pool_quant is not None:
+            result = pool_quant.put_quantized(self.m_store, keys, adds, sizes)
+        else:
+            result = self.m_store.put(keys, adds, sizes, session_ids)
         if isinstance(result, list):
             if len(result) != len(keys) or not all(result):
                 return False
@@ -1083,6 +1116,13 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
 
     def _handle_stored_request(self, req_meta: ReqMeta) -> bool:
         """Store missing KV chunks; log validation/PUT failures and return False."""
+        if not getattr(self, "_pq_entry_logged", False):
+            self._pq_entry_logged = True
+            logger.debug(
+                "pool_quant[save-path]: _handle_stored_request entered class=%s can_save=%s",
+                type(self).__name__,
+                getattr(req_meta, "can_save", None),
+            )
         if req_meta.can_save is False:
             return False
         token_len = req_meta.token_len_chunk
@@ -1263,7 +1303,10 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             affinity_id = req_meta.affinity_session_id
             session_ids = [affinity_id] * len(keys)
             put_result: bool | list[bool] | None
-            if self.host_memory_group_ids:
+            pool_quant = self._pool_quant()
+            if pool_quant is not None:
+                put_result = pool_quant.put_quantized(self.m_store, keys, addrs, sizes)
+            elif self.host_memory_group_ids:
                 memory_location = (
                     MemoryLocation.HOST if group_id in self.host_memory_group_ids else MemoryLocation.DEVICE
                 )
@@ -1455,7 +1498,11 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
             )
             load_get_start = time.perf_counter() if self._record_operation_cb is not None else 0.0
             if memory_locations is None:
-                ret = self.m_store.get(key_list, addr_list, size_list)
+                pool_quant = self._pool_quant()
+                if pool_quant is not None:
+                    ret = pool_quant.get_quantized(self.m_store, key_list, addr_list, size_list)
+                else:
+                    ret = self.m_store.get(key_list, addr_list, size_list)
             else:
                 ret = get_bulk_by_memory_location(
                     self.m_store,
