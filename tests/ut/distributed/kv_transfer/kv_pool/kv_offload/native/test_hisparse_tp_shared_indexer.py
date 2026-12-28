@@ -261,7 +261,7 @@ def test_multi_connector_shared_region_tp_consistency_and_dp_isolation(
         monkeypatch.setattr(region_mod, "SHM_PATH", str(tmp_path))
     monkeypatch.setitem(factory.OffloadingSpecFactory._registry, "CPUOffloadingSpec", lambda: npu.NPUOffloadingSpec)
     monkeypatch.setattr(cpu_npu, "is_pin_memory_available", lambda: False)
-    monkeypatch.setattr(cpu_npu, "register_pinned_host_memory", lambda: None)
+    monkeypatch.setattr(cpu_npu, "register_host_offload_memory", lambda: None)
     monkeypatch.setattr(
         cpu_npu,
         "SingleDirectionNPUOffloadingHandler",
