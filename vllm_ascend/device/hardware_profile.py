@@ -194,6 +194,10 @@ class HardwareCapability(Enum):
     KDA_PCP_AGMM = auto()
     # Native sparse indexer ABI with INT8 Q/K, FP16 scales and FP32 scores.
     NATIVE_INT8_SPARSE = auto()
+    # Paged INT8 QLI v2 with request-batched compressed causal decode.
+    INT8_QLI_V2_REQUEST_BATCHED_DECODE = auto()
+    # Native mode 7 GBSA supports 64 eager queries in a QSA HiSparse packed-page chunk.
+    QSA_INT8_C8_DECODE_CHUNK64 = auto()
     # Reserve host CPUs for interrupt handling when constructing worker CPU pools.
     IRQ_CPU_RESERVATION = auto()
     # Create the local communication resource used by supported KV-transfer deployments.
@@ -485,6 +489,8 @@ _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.KDA_PCP_PACKED_OUTPUT,
     HardwareCapability.KDA_PCP_AGMM,
     HardwareCapability.NATIVE_INT8_SPARSE,
+    HardwareCapability.INT8_QLI_V2_REQUEST_BATCHED_DECODE,
+    HardwareCapability.QSA_INT8_C8_DECODE_CHUNK64,
     HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
     HardwareCapability.ENGRAM_ROTATED_GATE,
     HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
@@ -522,6 +528,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.NATIVE_INT8_SPARSE,
                 HardwareCapability.ENGRAM_ROTATED_GATE,
                 HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
+                HardwareCapability.INT8_QLI_V2_REQUEST_BATCHED_DECODE,
                 HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
                 HardwareCapability.MM_REDUCE_SCATTER_BF16,
                 HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,

@@ -333,6 +333,7 @@ class AscendHiSparseBackend(HiSparseBackend):
             attention_block_stride=attention_block_stride,
             attention_lengths=attention_lengths,
             logical_attention_capacity=logical_attention_capacity,
+            qsa_eager_slot_invalidation=getattr(runtime, "_ascend_qsa_eager_slot_invalidation", None),
         )
         if is_c8:
             _bind_overlap_host_cache(runtime, ops)
