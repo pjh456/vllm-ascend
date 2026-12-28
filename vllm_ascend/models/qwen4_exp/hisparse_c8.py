@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -26,6 +27,13 @@ if TYPE_CHECKING:
 
 _DECODE_QUERY_CHUNK = 32
 _INT8_C8_DECODE_QUERY_CHUNK = 64
+_INT8_C8_SHARED_DECODE_REQ_CHUNK = 64
+_SHARED_DECODE_ENV = "VLLM_ASCEND_QSA_C8_HISPARSE_SHARED_DECODE"
+
+
+def _shared_c8_decode_enabled() -> bool:
+    """Enable MTP shared-union INT8 C8 decode gather and grouped GBSA (opt out with =0)."""
+    return os.environ.get(_SHARED_DECODE_ENV, "1") != "0"
 
 
 def _fused_c8_decode_enabled() -> bool:
@@ -93,6 +101,27 @@ def pack_qsa_c8_rows(layer: AscendQwen4ExpQSAAttention, key: torch.Tensor, value
         value.flatten(1), layer.v_cache_scale_reciprocal, None, torch.float8_e4m3fn, -1, False
     ).view_as(value)
     return _pack_c8_components(kv_format, key_codes, value_codes, key_scale.view(torch.uint8).flatten(-2))
+
+
+def try_store_qsa_c8_hisparse_rows(
+    layer: AscendQwen4ExpQSAAttention,
+    resident: torch.Tensor,
+    slots: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+) -> bool:
+    """Quantize, pack, and scatter INT8_C8 rows directly into HiSparse resident storage when supported."""
+    if (
+        resident.device.type != "npu"
+        or getattr(layer, "qsa_kv_format", None) is not QSAKVCacheFormat.INT8_C8
+        or getattr(layer, "num_kv_heads", None) != 1
+        or getattr(layer, "head_dim", None) != 256
+        or not _fused_c8_decode_enabled()
+    ):
+        return False
+    from vllm_ascend.ops.triton.qwen4_exp.c8_hisparse import try_store_qsa_int8_c8_hisparse_rows
+
+    return try_store_qsa_int8_c8_hisparse_rows(resident, slots, key, value, layer.fa_v.scale)
 
 
 def _unpack_c8_pages(
@@ -256,6 +285,9 @@ def _attend_fused_qsa_int8_c8_pages(
     table: torch.Tensor,
     cu_q: torch.Tensor,
     output: torch.Tensor,
+    *,
+    kv_lengths: torch.Tensor | None = None,
+    max_seqlen_q: int = 1,
 ) -> torch.Tensor:
     from vllm_ascend.ops.gbsa import (
         GBSAQuantMode,
@@ -267,7 +299,7 @@ def _attend_fused_qsa_int8_c8_pages(
     common = dict(
         seqused_q=used_q,
         cu_seqlens_q=cu_q,
-        seqused_kv=lengths,
+        seqused_kv=lengths if kv_lengths is None else kv_lengths,
         layout_q="TND",
         layout_kv="PA_BBND",
         layout_sparse_pattern=4,
@@ -285,7 +317,7 @@ def _attend_fused_qsa_int8_c8_pages(
         1,
         head_dim,
         [1, GBSA_COMPRESS_RATIO],
-        max_seqlen_q=1,
+        max_seqlen_q=max_seqlen_q,
         max_seqlen_kv=int(table.shape[1] * GBSA_PAGE_SIZE),
         **common,
     )
@@ -308,6 +340,85 @@ def _attend_fused_qsa_int8_c8_pages(
     )
     torch.where((lengths > 0).view(-1, 1, 1), result, result.new_zeros(()), out=output)
     return output
+
+
+def _try_attend_resolved_qsa_c8_shared(
+    layer: AscendQwen4ExpQSAAttention,
+    query: torch.Tensor,
+    packed: torch.Tensor,
+    compact: torch.Tensor,
+    physical: torch.Tensor,
+    logical_positions: torch.Tensor,
+    output: torch.Tensor,
+    lengths: torch.Tensor,
+    page_stride_rows: int,
+    q_len: int,
+) -> bool:
+    if (
+        not _shared_c8_decode_enabled()
+        or layer.qsa_kv_format is not QSAKVCacheFormat.INT8_C8
+        or layer.num_kv_heads != 1
+        or layer.head_dim != 256
+        or physical.device.type != "npu"
+    ):
+        return False
+
+    from vllm_ascend.ops.triton.qwen4_exp.c8_hisparse import (
+        supports_qsa_int8_c8_shared_decode,
+        try_fused_qsa_int8_c8_shared_decode_gather,
+    )
+
+    if not supports_qsa_int8_c8_shared_decode(
+        packed, compact, physical, logical_positions, page_stride_rows, layer.head_dim, q_len
+    ):
+        return False
+
+    num_reqs = physical.shape[0] // q_len
+    req_chunk = _INT8_C8_SHARED_DECODE_REQ_CHUNK
+    for req_start in range(0, num_reqs, req_chunk):
+        req_end = min(req_start + req_chunk, num_reqs)
+        # Keep the trailing remainder on the single-request fallback if chunking splits off 1 req.
+        tok_slice = slice(req_start * q_len, req_end * q_len)
+        fused = try_fused_qsa_int8_c8_shared_decode_gather(
+            packed,
+            compact[tok_slice],
+            physical[tok_slice],
+            logical_positions[tok_slice],
+            lengths[tok_slice],
+            page_stride_rows,
+            layer.head_dim,
+            q_len,
+        )
+        if fused is None:
+            _attend_resolved_qsa_c8_chunk(
+                layer,
+                query[tok_slice],
+                packed,
+                physical[tok_slice],
+                output[tok_slice],
+                lengths[tok_slice],
+                page_stride_rows,
+                allow_fused_gather=True,
+            )
+            continue
+        keys, values, k_scale, sparse_idx, sparse_count, kv_lens, used_q, table, cu_q = fused
+        _attend_fused_qsa_int8_c8_pages(
+            layer,
+            query[tok_slice],
+            keys,
+            values,
+            k_scale,
+            sparse_idx,
+            sparse_count,
+            lengths[tok_slice],
+            used_q,
+            table,
+            cu_q,
+            output[tok_slice],
+            kv_lengths=kv_lens,
+            max_seqlen_q=q_len,
+        )
+    return True
 
 
 def _attend_resolved_qsa_c8_chunk(
@@ -406,6 +517,9 @@ def attend_resolved_qsa_c8(
     output: torch.Tensor,
     *,
     allow_fused_gather: bool = False,
+    compact: torch.Tensor | None = None,
+    logical_positions: torch.Tensor | None = None,
+    uniform_decode_q_len: int = 1,
 ) -> torch.Tensor:
     """Use bounded private native pages and return valid selected lengths."""
     num_queries = query.shape[0]
@@ -419,6 +533,25 @@ def attend_resolved_qsa_c8(
         raise ValueError("QSA C8 HiSparse page strides must be a multiple of one packed row")
     page_stride_rows = packed.stride(0) // token_stride
     allow_fused_gather = allow_fused_gather and _fused_c8_decode_enabled()
+    if (
+        allow_fused_gather
+        and uniform_decode_q_len >= 2
+        and compact is not None
+        and logical_positions is not None
+        and _try_attend_resolved_qsa_c8_shared(
+            layer,
+            query,
+            packed,
+            compact,
+            physical,
+            logical_positions,
+            output,
+            lengths,
+            page_stride_rows,
+            uniform_decode_q_len,
+        )
+    ):
+        return lengths
     chunk_size = _resolved_qsa_c8_chunk_size(layer, packed, physical, page_stride_rows, allow_fused_gather)
     # Query counts and chunk bounds are fixed for each captured graph shape.
     # Intermediate page storage is released before advancing to the next chunk.
@@ -459,4 +592,5 @@ __all__ = [
     "attend_resolved_qsa_c8",
     "attend_staged_qsa_c8",
     "pack_qsa_c8_rows",
+    "try_store_qsa_c8_hisparse_rows",
 ]

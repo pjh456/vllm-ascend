@@ -34,9 +34,34 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_hisparse import expand_qsa_decode_indi
 
 from .c8_formats import QSAKVCacheFormat, qsa_c8_row_width
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS, qsa_gbsa_attention
-from .hisparse_c8 import attend_resolved_qsa_c8, attend_staged_qsa_c8, pack_qsa_c8_rows
+from .hisparse_c8 import (
+    _fused_c8_decode_enabled,
+    attend_resolved_qsa_c8,
+    attend_staged_qsa_c8,
+    pack_qsa_c8_rows,
+    try_store_qsa_c8_hisparse_rows,
+)
 from .lightning_indexer import QSAIndexerMetadataProtocol
 from .qsa import AscendQSABackend, AscendQSAMetadataBuilder, AscendQwen4ExpQSAAttention, _store_qsa_cache_rows
+
+
+def _uniform_decode_query_len(
+    query_start_loc_cpu: torch.Tensor | None,
+    num_decodes: int,
+    num_decode_tokens: int,
+) -> int:
+    """Return the shared decode query length when all decode requests have uniform q_len >= 2."""
+    if num_decodes < 2 or num_decode_tokens <= num_decodes or num_decode_tokens % num_decodes != 0:
+        return 1
+    q_len = num_decode_tokens // num_decodes
+    if query_start_loc_cpu is None or query_start_loc_cpu.numel() < num_decodes + 1:
+        return 1
+    starts = query_start_loc_cpu[: num_decodes + 1].tolist()
+    if starts[0] != 0 or starts[-1] != num_decode_tokens:
+        return 1
+    if all(end - start == q_len for start, end in zip(starts, starts[1:])):
+        return q_len
+    return 1
 
 
 @dataclass
@@ -49,6 +74,7 @@ class AscendQSAHiSparseMetadata(Qwen4ExpQSAMetadata):
     query_start_loc: torch.Tensor
     prefill: AscendHiSparsePrefillMetadata | None
     hisparse_for_capture: bool = False
+    uniform_decode_q_len: int = 1
 
 
 class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
@@ -102,6 +128,11 @@ class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
                     first_request=num_decodes,
                 )
             )
+        uniform_decode_q_len = _uniform_decode_query_len(
+            getattr(common, "query_start_loc_cpu", None),
+            num_decodes,
+            num_decode_tokens,
+        )
         return AscendQSAHiSparseMetadata(
             **vars(metadata),
             num_reqs=common.num_reqs,
@@ -111,6 +142,7 @@ class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
             req_id_per_token=common.token_to_req_indices(self.token_to_req_buffer),
             query_start_loc=common.query_start_loc,
             prefill=prefill,
+            uniform_decode_q_len=uniform_decode_q_len,
         )
 
 
@@ -213,25 +245,37 @@ def _attend_resolved_rows(
     """Attend to in-bounds rows compacted by the resolver, followed by -1 padding."""
     num_queries, _, dim = query.shape
     num_rows = packed_cache_row_capacity(packed)
-    rows = packed.as_strided((num_rows, num_kv_heads, 2 * dim), (packed.stride(1), 2 * dim, 1))
-    invalid = physical < 0
     fallback = physical[:, :1]
-
-    # Keep masked lanes away from unmapped storage, which may contain NaNs.
-    source_indices = torch.where(invalid, fallback.clamp_min(0), physical)
-    selected = rows.index_select(0, source_indices.long().flatten())
-    key, value = selected.view(num_queries, -1, num_kv_heads, 2 * dim).transpose(1, 2).split(dim, dim=-1)
-
     empty = fallback < 0
+
+    gathered = None
+    if num_kv_heads == 1 and dim == 256 and packed.device.type == "npu" and _fused_c8_decode_enabled():
+        from vllm_ascend.ops.triton.qwen4_exp.c8_hisparse import try_gather_bf16_qsa_hisparse_rows
+
+        gathered = try_gather_bf16_qsa_hisparse_rows(packed, physical, num_rows, dim)
+
+    if gathered is not None:
+        key, value, atten_mask = gathered
+    else:
+        rows = packed.as_strided((num_rows, num_kv_heads, 2 * dim), (packed.stride(1), 2 * dim, 1))
+        invalid = physical < 0
+        # Keep masked lanes away from unmapped storage, which may contain NaNs.
+        source_indices = torch.where(invalid, fallback.clamp_min(0), physical)
+        selected = rows.index_select(0, source_indices.long().flatten())
+        key, value = selected.view(num_queries, -1, num_kv_heads, 2 * dim).transpose(1, 2).split(dim, dim=-1)
+        key = key.contiguous()
+        value = value.contiguous()
+        atten_mask = invalid[:, None, None, :]
+
     result, _ = torch_npu.npu_fused_infer_attention_score(
         query.unsqueeze(2).contiguous(),
-        key.contiguous(),
-        value.contiguous(),
+        key,
+        value,
         num_heads=query.shape[1],
         num_key_value_heads=key.shape[1],
         input_layout="BNSD",
         scale=query.shape[-1] ** -0.5,
-        atten_mask=invalid[:, None, None, :],
+        atten_mask=atten_mask,
     )
     output.copy_(result.squeeze(2)).masked_fill_(empty[:, :, None], 0)
 
@@ -256,12 +300,12 @@ def run_qsa_hisparse(
     if num_written > 0:
         key_rows, value_rows = key[:num_written], value[:num_written]
         if c8:
-            packed = pack_qsa_c8_rows(layer, key_rows, value_rows)
-            store_view = resident.view(torch.uint8)
+            if not try_store_qsa_c8_hisparse_rows(layer, resident, slots, key_rows, value_rows):
+                packed = pack_qsa_c8_rows(layer, key_rows, value_rows)
+                _store_qsa_cache_rows(resident.view(torch.uint8).unsqueeze(2), slots, packed)
         else:
             packed = torch.cat((key_rows, value_rows), dim=-1).flatten(1)
-            store_view = resident
-        _store_qsa_cache_rows(store_view.unsqueeze(2), slots, packed)
+            _store_qsa_cache_rows(resident.unsqueeze(2), slots, packed)
     finish_hisparse_kv_update(cache, metadata)
 
     group_topk = layer.indexer.token_topk // GBSA_COMPRESS_RATIO
@@ -307,6 +351,14 @@ def run_qsa_hisparse(
         physical_cache = group.physical_kv_cache(0)
         decode_output = output[decode]
         if c8:
+            shared_q_len = (
+                1 if getattr(layer.indexer, "skip_topk", False) else getattr(metadata, "uniform_decode_q_len", 1)
+            )
+            decode_positions = (
+                indexer_metadata.logical_positions[decode]
+                if indexer_metadata is not None and getattr(indexer_metadata, "logical_positions", None) is not None
+                else None
+            )
             lengths = attend_resolved_qsa_c8(
                 layer,
                 query[decode],
@@ -314,6 +366,9 @@ def run_qsa_hisparse(
                 physical,
                 decode_output,
                 allow_fused_gather=(kv_format is QSAKVCacheFormat.INT8_C8 and num_decode_tokens == num_tokens),
+                compact=decode_indices,
+                logical_positions=decode_positions,
+                uniform_decode_q_len=shared_q_len,
             )
             decode_output.masked_fill_(lengths[:, None, None] == 0, 0)
         else:
