@@ -25,6 +25,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import StoreLookupResult, TailKeyBoundary
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import block_hash_to_bytes, block_hash_to_str
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_quant import q8_keys
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import BaseKVPoolWorker
@@ -42,7 +43,7 @@ def iter_present_lookup_candidates(store: Any, keys: list[str], variant_counts: 
     """Yield a candidate's index when all of its rank keys exist."""
     if not keys:
         return
-    values = store.exists(keys)
+    values = store.exists(q8_keys(keys))
     if values is None or len(values) != len(keys):
         raise ValueError("Incomplete Store existence response")
     offset = 0

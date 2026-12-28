@@ -42,6 +42,13 @@ def _bool_env(name: str, default: bool) -> bool:
     raise ValueError(f"Invalid value for environment variable {name}: {raw!r}. Expected '0' or '1'.")
 
 
+def _strict_binary_env(name: str, default: str = "0") -> bool:
+    value = os.getenv(name, default)
+    if value not in {"0", "1"}:
+        raise ValueError(f"{name} must be either '0' or '1', got {value!r}")
+    return value == "1"
+
+
 # The begin-* and end* here are used by the documentation generator
 # to extract the used env vars.
 
@@ -96,6 +103,17 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST": lambda: _bool_env(
         "VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST", False
     ),
+    # Enable INT8 quantized KV storage for the AscendStore KV pool. Quantization
+    # happens at the pool boundary only: engine KV caches and the P->D transfer
+    # remain bf16. Toggling requires a pool flush (stale bf16 objects would
+    # collide with q8 objects). Default: 0 (disabled). Valid values: 0 or 1.
+    # This configuration is not sensitive.
+    "VLLM_ASCEND_KV_POOL_QUANT": lambda: _strict_binary_env("VLLM_ASCEND_KV_POOL_QUANT"),
+    # Scope pool-quant bridge syncs to the current NPU stream instead of a
+    # device-wide synchronize. Only effective when VLLM_ASCEND_KV_POOL_QUANT
+    # is enabled. Default: 0 (device-wide). Valid values: 0 or 1.
+    # This configuration is not sensitive.
+    "VLLM_ASCEND_KV_POOL_QUANT_STREAM_SYNC": lambda: _strict_binary_env("VLLM_ASCEND_KV_POOL_QUANT_STREAM_SYNC"),
 }
 
 # end-env-vars-definition
