@@ -17,7 +17,7 @@ from vllm.models.qwen4_exp.common.qsa import Qwen4ExpQSAMetadata, Qwen4ExpQSAMet
 from vllm.v1.attention.backend import AttentionCGSupport, CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder, get_sparse_mla_index_group_max_rows
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-from vllm.v1.hisparse.runtime import HiSparseCacheHandle
+from vllm.v1.hisparse.runtime import HiSparseCacheHandle, HiSparsePrefillStagingPlan
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -64,6 +64,153 @@ def _uniform_decode_query_len(
     return 1
 
 
+# Bound temporary staged KV / unpacked K,V memory when many long prefix-hit
+# requests share a single prefill step.
+_MAX_STAGED_PREFILL_BLOCKS = 2048
+# Keep small prefills on the direct single-stage path without pruning overhead.
+_SPARSE_PRUNE_PREFILL_MIN_BLOCKS = 512
+
+
+def _plan_prefill_request_chunks(
+    lengths_cpu: torch.Tensor,
+    query_start_loc_cpu: torch.Tensor | None,
+    num_decodes: int,
+    num_reqs: int,
+    num_decode_tokens: int,
+    block_size: int,
+    max_blocks: int = _MAX_STAGED_PREFILL_BLOCKS,
+) -> tuple[tuple[int, int, int, int], ...]:
+    """Partition prefill requests into bounded-block chunks on CPU."""
+    num_prefills = num_reqs - num_decodes
+    if num_prefills <= 0 or query_start_loc_cpu is None or query_start_loc_cpu.numel() < num_reqs + 1:
+        return ()
+    starts = query_start_loc_cpu[num_decodes : num_reqs + 1].tolist()
+    prefill_lengths = lengths_cpu[num_decodes:num_reqs].tolist()
+    chunks: list[tuple[int, int, int, int]] = []
+    chunk_req_start = 0
+    chunk_blocks = 0
+    for req_idx, seq_len in enumerate(prefill_lengths):
+        req_blocks = max((int(seq_len) + block_size - 1) // block_size, 1)
+        if req_idx > chunk_req_start and chunk_blocks + req_blocks > max_blocks:
+            chunks.append(
+                (
+                    chunk_req_start,
+                    req_idx,
+                    int(starts[chunk_req_start]) - num_decode_tokens,
+                    int(starts[req_idx]) - num_decode_tokens,
+                )
+            )
+            chunk_req_start = req_idx
+            chunk_blocks = 0
+        chunk_blocks += req_blocks
+    chunks.append(
+        (
+            chunk_req_start,
+            num_prefills,
+            int(starts[chunk_req_start]) - num_decode_tokens,
+            int(starts[num_prefills]) - num_decode_tokens,
+        )
+    )
+    return tuple(chunks)
+
+
+def _gather_chunk_table_blocks(
+    chunk_table: torch.Tensor,
+    req_ids: torch.Tensor,
+    logical_cols: torch.Tensor,
+    valid_mask: torch.Tensor,
+) -> torch.Tensor:
+    num_reqs, num_cols = chunk_table.shape
+    safe_req = req_ids.to(torch.int64).clamp(0, num_reqs - 1)
+    safe_col = logical_cols.to(torch.int64).clamp(0, num_cols - 1)
+    flat_idx = safe_req * num_cols + safe_col
+    gathered = chunk_table.reshape(-1).index_select(0, flat_idx.reshape(-1))
+    return torch.where(valid_mask.reshape(-1), gathered, gathered.new_zeros(()))
+
+
+def _build_sparse_prefill_staging_plan(
+    plan: HiSparsePrefillStagingPlan,
+    req_start: int,
+    req_end: int,
+    compact_chunk: torch.Tensor,
+    requests_chunk: torch.Tensor,
+    positions_chunk: torch.Tensor,
+    lengths_chunk: torch.Tensor,
+) -> tuple[HiSparsePrefillStagingPlan, torch.Tensor]:
+    """Prune a prefill staging plan to only blocks referenced by this query chunk."""
+    block_size = plan.block_size
+    total_blocks = plan.row_ids.shape[1] // block_size
+    chunk_table = plan.block_table[req_start:req_end].contiguous()
+    num_reqs, num_cols = chunk_table.shape
+    device = chunk_table.device
+    if total_blocks <= 1 or num_reqs == 0 or num_cols == 0:
+        return plan, chunk_table
+
+    # When queries are dense relative to the chunk's logical pages (e.g. an
+    # 8192-token Turn-1 chunked prefill), almost every block in chunk_table is
+    # touched; skip scanning millions of compact indices and keep chunk_table.
+    if compact_chunk.shape[0] * 4 >= chunk_table.numel():
+        candidate_blocks = torch.cat((chunk_table.new_zeros((1,)), chunk_table.reshape(-1)))
+    else:
+        groups_per_block = block_size // GBSA_COMPRESS_RATIO
+        groups = compact_chunk[:, :-GBSA_RESIDUAL_TOKENS]
+        tails = compact_chunk[:, -GBSA_RESIDUAL_TOKENS:]
+        group_cols = groups.div(groups_per_block, rounding_mode="floor")
+        tail_cols = tails.div(block_size, rounding_mode="floor")
+        pos_cols = positions_chunk.div(block_size, rounding_mode="floor").unsqueeze(1)
+
+        valid_groups = (groups >= 0) & (group_cols < num_cols)
+        valid_tails = (tails >= 0) & (tail_cols < num_cols)
+        valid_pos = (positions_chunk >= 0).unsqueeze(1) & (pos_cols < num_cols)
+
+        all_cols = torch.cat((group_cols, tail_cols, pos_cols), dim=1)
+        all_valid = torch.cat((valid_groups, valid_tails, valid_pos), dim=1)
+        req_expanded = requests_chunk.unsqueeze(1).expand_as(all_cols)
+        token_blocks = _gather_chunk_table_blocks(chunk_table, req_expanded, all_cols, all_valid)
+
+        last_cols = (lengths_chunk - 1).clamp_min(0).div(block_size, rounding_mode="floor")
+        last_valid = (lengths_chunk > 0) & (last_cols < num_cols)
+        req_range = torch.arange(num_reqs, device=device, dtype=torch.int32)
+        end_blocks = _gather_chunk_table_blocks(chunk_table, req_range, last_cols, last_valid)
+
+        candidate_blocks = torch.cat((chunk_table.new_zeros((1,)), token_blocks, end_blocks))
+    candidate_blocks = candidate_blocks.clamp(0, total_blocks - 1).to(torch.int64)
+    used_mask = torch.zeros(total_blocks, dtype=torch.bool, device=device)
+    used_mask.index_fill_(0, candidate_blocks, True)
+    used_blocks = torch.nonzero(used_mask, as_tuple=False).squeeze(-1)
+    num_used = int(used_blocks.shape[0])
+    if num_used == total_blocks:
+        return plan, chunk_table
+
+    remap = torch.zeros(total_blocks, dtype=torch.int32, device=device)
+    remap.index_copy_(0, used_blocks, torch.arange(num_used, dtype=torch.int32, device=device))
+    sub_table = remap.index_select(0, chunk_table.reshape(-1).to(torch.int64).clamp(0, total_blocks - 1)).view_as(
+        chunk_table
+    )
+
+    sub_row_ids = plan.row_ids.view(total_blocks, block_size).index_select(0, used_blocks).reshape(1, -1).contiguous()
+    sub_miss_mask = (
+        plan.miss_mask.view(total_blocks, block_size).index_select(0, used_blocks).reshape(1, -1).contiguous()
+    )
+    sub_gpu_row_ids = (
+        plan.gpu_row_ids.view(total_blocks, block_size).index_select(0, used_blocks).reshape(1, -1).contiguous()
+        if plan.gpu_row_ids is not None
+        else None
+    )
+    sub_dst_rows = torch.arange(num_used * block_size, dtype=torch.int32, device=device).view(1, -1)
+    extra = {"first_request": plan.first_request} if hasattr(plan, "first_request") else {}
+    sub_plan = HiSparsePrefillStagingPlan(
+        block_table=sub_table,
+        row_ids=sub_row_ids,
+        dst_rows=sub_dst_rows,
+        miss_mask=sub_miss_mask,
+        block_size=block_size,
+        gpu_row_ids=sub_gpu_row_ids,
+        **extra,
+    )
+    return sub_plan, sub_table
+
+
 @dataclass
 class AscendQSAHiSparseMetadata(Qwen4ExpQSAMetadata):
     num_reqs: int
@@ -75,6 +222,7 @@ class AscendQSAHiSparseMetadata(Qwen4ExpQSAMetadata):
     prefill: AscendHiSparsePrefillMetadata | None
     hisparse_for_capture: bool = False
     uniform_decode_q_len: int = 1
+    prefill_req_chunks: tuple[tuple[int, int, int, int], ...] = ()
 
 
 class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
@@ -114,6 +262,7 @@ class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
         )
         block_size = self.kv_cache_spec.block_size
         prefill = None
+        prefill_req_chunks: tuple[tuple[int, int, int, int], ...] = ()
         if num_prefills:
             from vllm.v1.hisparse.runtime import hisparse_staging_block_capacity
 
@@ -127,6 +276,14 @@ class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
                     hisparse_staging_block_capacity(lengths[num_decodes:], block_size),
                     first_request=num_decodes,
                 )
+            )
+            prefill_req_chunks = _plan_prefill_request_chunks(
+                lengths,
+                getattr(common, "query_start_loc_cpu", None),
+                num_decodes,
+                common.num_reqs,
+                num_decode_tokens,
+                block_size,
             )
         uniform_decode_q_len = _uniform_decode_query_len(
             getattr(common, "query_start_loc_cpu", None),
@@ -143,6 +300,7 @@ class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
             query_start_loc=common.query_start_loc,
             prefill=prefill,
             uniform_decode_q_len=uniform_decode_q_len,
+            prefill_req_chunks=prefill_req_chunks,
         )
 
 
@@ -195,10 +353,12 @@ def init_qsa_hisparse(layer: AscendQwen4ExpQSAAttention, config: VllmConfig) -> 
         cache_dtype = "bfloat16"
     rows = get_sparse_mla_index_group_max_rows(config)
     # The resolver also needs a slot for each token in the partial group.
-    scratch = layer.topk_indices_buffer.new_empty((rows, layer.indexer.token_topk + GBSA_RESIDUAL_TOKENS))
+    selection_width = layer.indexer.token_topk + GBSA_RESIDUAL_TOKENS
+    scratch = layer.topk_indices_buffer.new_empty((rows, selection_width))
     layer.index_group, _ = SparseMLAIndexGroupBuilder(scratch, rows).register_layer(
         True, config, row_width=row_width, kv_cache_dtype=cache_dtype
     )
+    layer._hisparse_selection_width = selection_width
     layer.indexer.hisparse_enabled = True
     layer.hisparse_cache = layer.index_group.cache(0)
     if kv_format is QSAKVCacheFormat.BF16:
@@ -314,6 +474,8 @@ def run_qsa_hisparse(
     if num_decode_tokens:
         decode = slice(num_decode_tokens)
         logical = group.logical_topk_indices[decode]
+        selection_width = getattr(layer, "_hisparse_selection_width", layer.indexer.token_topk + GBSA_RESIDUAL_TOKENS)
+        logical_active = logical if logical.shape[1] == selection_width else logical[:, :selection_width]
         decode_indices = compact[decode]
         if c8:
             use_triton_indices = (
@@ -325,7 +487,7 @@ def run_qsa_hisparse(
                 == getattr(metadata, "num_decodes", 1)
             )
             if not use_triton_indices or not try_expand_qsa_decode_indices(
-                decode_indices, logical, GBSA_COMPRESS_RATIO
+                decode_indices, logical_active, GBSA_COMPRESS_RATIO
             ):
                 if (
                     not use_triton_indices
@@ -333,13 +495,13 @@ def run_qsa_hisparse(
                     and num_decode_tokens <= 16
                     and decode_indices.stride(1) == 1
                 ):
-                    expand_qsa_decode_indices(decode_indices, logical, GBSA_COMPRESS_RATIO)
+                    expand_qsa_decode_indices(decode_indices, logical_active, GBSA_COMPRESS_RATIO)
                 else:
-                    logical.copy_(_expand_decode_indices(decode_indices))
+                    logical_active.copy_(_expand_decode_indices(decode_indices))
         elif compact.device.type == "npu":
-            expand_qsa_decode_indices(decode_indices, logical, GBSA_COMPRESS_RATIO)
+            expand_qsa_decode_indices(decode_indices, logical_active, GBSA_COMPRESS_RATIO)
         else:
-            logical.copy_(_expand_decode_indices(decode_indices))
+            logical_active.copy_(_expand_decode_indices(decode_indices))
         group.set_logical_topk_ready(0)
         physical = cache.resolve_residency(
             metadata.req_id_per_token[decode],
@@ -348,6 +510,8 @@ def run_qsa_hisparse(
             block_size=metadata.block_size,
             num_valid_rows=metadata.query_start_loc[-1:],
         )
+        if physical.shape[1] > selection_width:
+            physical = physical[:, :selection_width]
         physical_cache = group.physical_kv_cache(0)
         decode_output = output[decode]
         if c8:
@@ -365,7 +529,7 @@ def run_qsa_hisparse(
                 physical_cache,
                 physical,
                 decode_output,
-                allow_fused_gather=(kv_format is QSAKVCacheFormat.INT8_C8 and num_decode_tokens == num_tokens),
+                allow_fused_gather=(kv_format is QSAKVCacheFormat.INT8_C8),
                 compact=decode_indices,
                 logical_positions=decode_positions,
                 uniform_decode_q_len=shared_q_len,
@@ -377,27 +541,101 @@ def run_qsa_hisparse(
         return
 
     prefill = slice(num_decode_tokens, num_tokens)
+    num_prefill_tokens = num_tokens - num_decode_tokens
     # Split the registered Host tensor's row axis without copying its storage.
     host = cache.runtime.host_cache.unflatten(0, (-1, metadata.block_size))
-    staged, table, requests = group.stage_prefill_rows(0, host, metadata)
-    requests = requests[: num_tokens - num_decode_tokens]
     positions = indexer_metadata.logical_positions[prefill]
     lengths = indexer_metadata.seq_lens[metadata.num_decodes : metadata.num_reqs]
+    compact_prefill = compact[prefill]
+    query_prefill = query[prefill]
+    output_prefill = output[prefill]
+
+    prefill_meta = getattr(metadata, "prefill", None)
+    plan = getattr(prefill_meta, "host_staging_plan", None)
+    num_plan_blocks = plan.row_ids.shape[1] // plan.block_size if plan is not None else 0
+    chunks = getattr(metadata, "prefill_req_chunks", ())
+    needs_chunking = len(chunks) > 1 or num_plan_blocks > _MAX_STAGED_PREFILL_BLOCKS
+    needs_sparse_prune = num_plan_blocks > _SPARSE_PRUNE_PREFILL_MIN_BLOCKS and num_prefill_tokens * 4 < num_plan_blocks
+    if plan is not None and (needs_chunking or needs_sparse_prune):
+        resident_cache = None
+        if cache.view is not None and cache.block_table is not None:
+            cache.ensure_prefill_gpu_sources(plan, metadata.num_decodes)
+            resident_cache = cache.view.cache
+        requests = metadata.req_id_per_token[num_decode_tokens:num_tokens]
+        if metadata.num_decodes > 0:
+            requests = requests - metadata.num_decodes
+        chunks = chunks or ((0, metadata.num_reqs - metadata.num_decodes, 0, num_prefill_tokens),)
+        for req_start, req_end, tok_start, tok_end in chunks:
+            tok_start = min(tok_start, num_prefill_tokens)
+            tok_end = min(tok_end, num_prefill_tokens)
+            if tok_start >= tok_end or req_start >= req_end:
+                continue
+            tok_slice = slice(tok_start, tok_end)
+            req_chunk = requests[tok_slice]
+            if req_start > 0:
+                req_chunk = req_chunk - req_start
+            compact_chunk = compact_prefill[tok_slice]
+            pos_chunk = positions[tok_slice]
+            len_chunk = lengths[req_start:req_end]
+            sub_plan, sub_table = _build_sparse_prefill_staging_plan(
+                plan, req_start, req_end, compact_chunk, req_chunk, pos_chunk, len_chunk
+            )
+            staged = cache.runtime.gather_prefill_cache(host, sub_plan, resident_cache=resident_cache)
+            if c8:
+                attend_staged_qsa_c8(
+                    layer,
+                    query_prefill[tok_slice],
+                    staged,
+                    compact_chunk,
+                    sub_table,
+                    req_chunk,
+                    pos_chunk,
+                    len_chunk,
+                    output_prefill[tok_slice],
+                )
+                del staged, sub_plan, sub_table
+            else:
+                keys, values = staged.unflatten(-1, (layer.num_kv_heads, 2 * layer.head_dim)).split(
+                    layer.head_dim, dim=-1
+                )
+                keys = keys.contiguous()
+                values = values.contiguous()
+                del staged, sub_plan
+                # Staging has already remapped the pages, including long prefill chunks.
+                qsa_gbsa_attention(
+                    query_prefill[tok_slice],
+                    keys,
+                    values,
+                    compact_chunk,
+                    sub_table,
+                    req_chunk,
+                    pos_chunk,
+                    len_chunk,
+                    output_prefill[tok_slice],
+                )
+                del keys, values, sub_table
+        return
+
+    staged, table, requests = group.stage_prefill_rows(0, host, metadata)
+    requests = requests[:num_prefill_tokens]
     if c8:
         attend_staged_qsa_c8(
-            layer, query[prefill], staged, compact[prefill], table, requests, positions, lengths, output[prefill]
+            layer, query_prefill, staged, compact_prefill, table, requests, positions, lengths, output_prefill
         )
         return
     keys, values = staged.unflatten(-1, (layer.num_kv_heads, 2 * layer.head_dim)).split(layer.head_dim, dim=-1)
+    keys = keys.contiguous()
+    values = values.contiguous()
+    del staged
     # Staging has already remapped the pages, including long prefill chunks.
     qsa_gbsa_attention(
-        query[prefill],
-        keys.contiguous(),
-        values.contiguous(),
-        compact[prefill],
+        query_prefill,
+        keys,
+        values,
+        compact_prefill,
         table,
         requests,
         positions,
         lengths,
-        output[prefill],
+        output_prefill,
     )

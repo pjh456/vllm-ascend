@@ -28,7 +28,7 @@ def _tensor(device, *, address, shape, dtype):
     )
 
 
-@pytest.fixture(params=[AscendDeviceType.A3, AscendDeviceType.A5])
+@pytest.fixture(params=[AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
 def binding(monkeypatch, request):
     device = SimpleNamespace(type="npu")
     stream = object()
@@ -112,7 +112,7 @@ def test_ineligible_warmup_keeps_upstream_path(binding, monkeypatch, reason):
     if reason == "disabled":
         worker.vllm_config.kernel_config.enable_jit_warmup = False
     elif reason == "other-device":
-        monkeypatch.setattr(recycled, "get_ascend_device_type", lambda: AscendDeviceType.A2)
+        monkeypatch.setattr(recycled, "get_ascend_device_type", lambda: AscendDeviceType._310P)
     elif reason == "capture":
         worker.backend.is_current_stream_capturing.return_value = True
     elif reason == "zero-block":
