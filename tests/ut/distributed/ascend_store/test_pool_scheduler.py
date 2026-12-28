@@ -3832,9 +3832,7 @@ def test_boundary_state_stride_accepts_same_boundary_atomically():
     scheduler._unfinished_requests = {"r1": (SimpleNamespace(block_hashes=[]), [])}
     meta = SimpleNamespace(requests=[], add_request=lambda req: meta.requests.append(req))
 
-    scheduler._handle_boundary_state_offloads(
-        {"r1": [(0, 11, 1000), (0, 12, 1000), (0, 13, 5000)]}, meta
-    )
+    scheduler._handle_boundary_state_offloads({"r1": [(0, 11, 1000), (0, 12, 1000), (0, 13, 5000)]}, meta)
 
     assert scheduler._request_trackers["r1"].last_boundary_state_tokens == 5000
     assert len(meta.requests) == 1
@@ -3857,9 +3855,7 @@ def test_boundary_state_stride_skips_whole_boundary():
     scheduler._unfinished_requests = {"r1": (SimpleNamespace(block_hashes=[]), [])}
     meta = SimpleNamespace(requests=[], add_request=lambda req: meta.requests.append(req))
 
-    scheduler._handle_boundary_state_offloads(
-        {"r1": [(0, 11, 1000), (0, 12, 1000), (0, 13, 2000)]}, meta
-    )
+    scheduler._handle_boundary_state_offloads({"r1": [(0, 11, 1000), (0, 12, 1000), (0, 13, 2000)]}, meta)
 
     assert meta.requests == []
     assert scheduler._request_trackers["r1"].last_boundary_state_tokens == 0

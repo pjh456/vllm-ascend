@@ -69,6 +69,24 @@ class TestEnvVariables(TestBase):
             with self.subTest(var=var_name):
                 getattr(envs_ascend, var_name)
 
+    def test_strict_binary_env_vars_are_strict_and_disabled_by_default(self):
+        # Pool-quant flags gate an optional storage format: they must default
+        # off and reject anything but 0/1 so a typo cannot silently disable
+        # quantization (or enable it against an unflushed pool).
+        for name in ("VLLM_ASCEND_KV_POOL_QUANT", "VLLM_ASCEND_KV_POOL_QUANT_STREAM_SYNC"):
+            original_val = os.environ.pop(name, None)
+            try:
+                self.assertFalse(getattr(envs_ascend, name))
+                for val in ("2", "true", "yes"):
+                    os.environ[name] = val
+                    with self.assertRaises(ValueError):
+                        getattr(envs_ascend, name)
+            finally:
+                if original_val is not None:
+                    os.environ[name] = original_val
+                else:
+                    os.environ.pop(name, None)
+
     def test_boolean_env_parsing_and_invalid_values(self):
         # Only 0/1 are accepted; every other value must fail loudly.
         rejected = ["true", "false", "yes", "no", "on", "off", "2", "enabled"]

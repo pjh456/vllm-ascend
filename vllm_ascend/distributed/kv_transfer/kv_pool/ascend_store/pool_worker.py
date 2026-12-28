@@ -95,6 +95,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_str,
     get_block_hashes,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_quant import q8_keys
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_quant_bridge import init_from_pool_worker, try_bridge
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database import (
     ChunkedTokenDatabase,
 )
@@ -822,6 +824,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         )
 
         self.kv_caches_base_addr = []
+        self._pool_quant_tensors: list = []
 
         registered_regions: dict[int, tuple[int, int]] = {}
         registration_caches = {**kv_caches, **auxiliary_caches} if auxiliary_caches else kv_caches
@@ -833,9 +836,29 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                 if not isinstance(region_len, int):
                     region_len = 0
                 self.kv_caches_base_addr.append(base_addr)
+                self._pool_quant_tensors.append(cache)
                 self._include_registration_range(registered_regions, cache, base_addr, region_len)
 
         self._align_kv_ptrs(registered_regions)
+        try:
+            logger.info(
+                "pool_quant[worker]: block_size=%s num_blocks=%s tensors=%d load_async=%s layerwise=%s tp_mismatch=%s",
+                self.block_size,
+                self.num_blocks,
+                len(self._pool_quant_tensors),
+                self.load_async,
+                bool(self.use_layerwise),
+                bool(self.tp_mismatch),
+            )
+            init_from_pool_worker(
+                self._pool_quant_tensors,
+                self.block_size,
+                load_async=self.load_async,
+                layerwise=bool(self.use_layerwise),
+                tp_mismatch=bool(self.tp_mismatch),
+            )
+        except Exception:
+            logger.exception("pool_quant init failed")
 
         if self.use_hybrid:
             for group_id, group_spec in enumerate(self.kv_cache_config.kv_cache_groups):
@@ -1067,7 +1090,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                     hits.append(0)
                     continue
 
-                res = self.m_store.exists(keys)  # type: ignore[assignment]
+                res = self.m_store.exists(q8_keys(keys))  # type: ignore[assignment]
 
                 if use_layerwise:
                     res = self.check_all_layers_exists(
@@ -1228,7 +1251,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         """Yield a candidate's index when all of its rank keys exist."""
         if not keys:
             return
-        values = self.m_store.exists(keys)
+        values = self.m_store.exists(q8_keys(keys))
         if values is None or len(values) != len(keys):
             raise ValueError("Incomplete Store existence response")
         offset = 0
@@ -1399,7 +1422,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
 
                 multi_tp_keys = self._expand_lookup_keys_by_rank(keys, group_id)
                 num_ranks = len(multi_tp_keys) // len(keys)
-                res = self.m_store.exists(multi_tp_keys)  # type: ignore[assignment]
+                res = self.m_store.exists(q8_keys(multi_tp_keys))  # type: ignore[assignment]
                 num_block = len(keys)
                 if use_layerwise:
                     res = self.check_all_layers_exists(
@@ -1621,7 +1644,21 @@ class KVPoolWorker(BaseKVPoolWorker):
             raise
         self._transfer_threads_started = True
 
+    def _pool_quant(self):
+        try:
+            return try_bridge(self.m_store)
+        except Exception:
+            logger.exception("pool_quant bridge init failed")
+            return None
+
     def start_load_kv(self, metadata: AscendConnectorMetadata):
+        if not getattr(self, "_pq_entry_start_load", False):
+            self._pq_entry_start_load = True
+            logger.debug(
+                "pool_quant[entry]: start_load_kv called use_layerwise=%s load_async=%s",
+                getattr(self, "use_layerwise", False),
+                getattr(self, "load_async", False),
+            )
         if self.shared_pool is not None:
             self.shared_pool.start_load(metadata)
             return
@@ -1737,7 +1774,11 @@ class KVPoolWorker(BaseKVPoolWorker):
             )
             load_get_start = time.perf_counter()
             self._wait_for_block_zeroing_before_get()
-            ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
+            pool_quant = self._pool_quant()
+            if pool_quant is not None:
+                ret = pool_quant.get_quantized(self.m_store, key_list_c, addr_list_c, size_list_c)
+            else:
+                ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
             self._record_kv_connector_operation(
                 "load_get",
                 time.perf_counter() - load_get_start,
@@ -1787,6 +1828,9 @@ class KVPoolWorker(BaseKVPoolWorker):
             )
 
     def wait_for_save(self, connector_metadata: AscendConnectorMetadata) -> None:
+        if not getattr(self, "_pq_entry_wait_for_save", False):
+            self._pq_entry_wait_for_save = True
+            logger.debug("pool_quant[entry]: wait_for_save called")
         assert self.kv_send_thread is not None
         send_thread = self.kv_send_thread
         if not isinstance(send_thread, KVCacheStoreSendingThread):

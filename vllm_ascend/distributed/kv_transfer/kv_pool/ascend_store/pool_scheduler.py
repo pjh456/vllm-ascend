@@ -98,10 +98,7 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         self.load_specs: dict[str, LoadSpec] = {}
         raw_stride = extra_config.get("boundary_state_offload_stride", 0)
         if not isinstance(raw_stride, int) or isinstance(raw_stride, bool) or raw_stride < 0:
-            raise ValueError(
-                "boundary_state_offload_stride must be a non-negative integer, "
-                f"got {raw_stride!r}"
-            )
+            raise ValueError(f"boundary_state_offload_stride must be a non-negative integer, got {raw_stride!r}")
         self.boundary_state_offload_stride = raw_stride
         if self.boundary_state_offload_stride > 0:
             logger.info(
@@ -676,9 +673,7 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         if not load_spec:
             return None
         store_hit_tokens = self._pop_store_hit_tokens(request_id)
-        resume_tokens = (
-            store_hit_tokens if store_hit_tokens is not None else load_spec.kvpool_cached_tokens
-        )
+        resume_tokens = store_hit_tokens if store_hit_tokens is not None else load_spec.kvpool_cached_tokens
         num_tokens_to_compute = load_spec.kvpool_cached_tokens
         if (
             not self._uses_bounded_lookup
@@ -860,19 +855,13 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
                     and block != NULL_BLOCK_ID
                     and boundary <= (tracker.prefill_end_tokens or tracker.num_prompt_tokens or 0)
                 ):
-                    by_boundary.setdefault(boundary, []).append(
-                        BoundaryPut(group, block, boundary)
-                    )
+                    by_boundary.setdefault(boundary, []).append(BoundaryPut(group, block, boundary))
             accepted: list[BoundaryPut] = []
             for boundary in sorted(by_boundary):
-                if not self._boundary_state_crosses_stride(
-                    getattr(tracker, "last_boundary_state_tokens", 0), boundary
-                ):
+                if not self._boundary_state_crosses_stride(getattr(tracker, "last_boundary_state_tokens", 0), boundary):
                     continue
                 accepted.extend(by_boundary[boundary])
-                tracker.last_boundary_state_tokens = max(
-                    getattr(tracker, "last_boundary_state_tokens", 0), boundary
-                )
+                tracker.last_boundary_state_tokens = max(getattr(tracker, "last_boundary_state_tokens", 0), boundary)
             if not accepted:
                 continue
             req_meta = save_metas.get(req_id)
@@ -1119,9 +1108,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         assert tracker.prefill_end_tokens is not None
         if boundary_tokens > tracker.prefill_end_tokens:
             return False
-        if not self._boundary_state_crosses_stride(
-            getattr(tracker, "last_boundary_state_tokens", 0), boundary_tokens
-        ):
+        if not self._boundary_state_crosses_stride(getattr(tracker, "last_boundary_state_tokens", 0), boundary_tokens):
             return False
 
         coord = self.cache_coordinator
@@ -1134,9 +1121,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             if block_id == NULL_BLOCK_ID:
                 return False
             mamba_puts.append(BoundaryPut(group_id, block_id, boundary))
-        tracker.last_boundary_state_tokens = max(
-            getattr(tracker, "last_boundary_state_tokens", 0), boundary_tokens
-        )
+        tracker.last_boundary_state_tokens = max(getattr(tracker, "last_boundary_state_tokens", 0), boundary_tokens)
         req_meta = ReqMeta(
             req_id=request.request_id,
             session_id=getattr(request, "session_id", None),
