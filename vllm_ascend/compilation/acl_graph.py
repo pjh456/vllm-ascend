@@ -246,13 +246,10 @@ class ACLGraphWrapper:
                 try:
                     preserve_this_capture = self.preserve_prefill_block_batching and (
                         self.preserve_prefill_block_batching_sizes is None
-                        or forward_context.batch_descriptor.num_tokens
-                        in self.preserve_prefill_block_batching_sizes
+                        or forward_context.batch_descriptor.num_tokens in self.preserve_prefill_block_batching_sizes
                     )
                     capture_ctx = (
-                        _allow_triton_block_batching_during_capture()
-                        if preserve_this_capture
-                        else nullcontext()
+                        _allow_triton_block_batching_during_capture() if preserve_this_capture else nullcontext()
                     )
                     with capture_ctx, torch.npu.graph(aclgraph, pool=self.graph_pool):
                         # `output` is managed by pytorch's aclgraph pool
