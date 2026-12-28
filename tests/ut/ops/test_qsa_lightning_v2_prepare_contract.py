@@ -17,7 +17,7 @@ def preparation(monkeypatch):
     runtime = ModuleType("vllm.triton_utils")
     runtime.__dict__.update(
         tl=SimpleNamespace(constexpr=object),
-        triton=SimpleNamespace(jit=lambda fn: launch, cdiv=lambda a, b: (a + b - 1) // b),
+        triton=SimpleNamespace(jit=lambda *a, **kw: (lambda fn: launch), cdiv=lambda a, b: (a + b - 1) // b),
     )
     monkeypatch.setitem(sys.modules, runtime.__name__, runtime)
     source = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/qwen4_exp/lightning_v2_prepare.py"
