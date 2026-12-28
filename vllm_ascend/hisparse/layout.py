@@ -5,6 +5,7 @@
 import math
 from collections import defaultdict
 from collections.abc import Collection, Iterator, Mapping, Sequence
+from copy import copy
 from dataclasses import replace
 from itertools import groupby
 from typing import Any, NamedTuple
@@ -13,6 +14,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core import kv_cache_planning
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.hisparse.layout import (
     HISPARSE_DEVICE_SUFFIX,
     HISPARSE_HOT_SUFFIX,
@@ -21,6 +23,7 @@ from vllm.v1.hisparse.layout import (
     get_hisparse_kv_cache_groups,
     get_hisparse_layers,
 )
+from vllm.v1.hisparse.types import ACTIVE_TAIL_PAGES
 from vllm.v1.kv_cache_interface import (
     HiSparsePageSpec,
     KVCacheGroup,
@@ -31,10 +34,12 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SparseCacheRole,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.hisparse.c8 import restore_c8_indexer_pages
 from vllm_ascend.hisparse.dspark import select_hisparse_groups_for_dspark
+from vllm_ascend.hisparse.indexer_pool import IndexerManager, PackedIndexerGroup
 from vllm_ascend.hisparse.utils import CANN_KPOOL_MAX_POOLED_ROWS, is_pooled_hisparse_indexer
 
 HISPARSE_PAGE_TYPES = (HiSparsePageSpec,)
@@ -206,13 +211,13 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
         sparse_groups = get_hisparse_kv_cache_groups(vllm_config, sparse_layer_entries)
         assert sparse_groups is not None
 
-        def make_recurrent_groups(block_stride: int):
+        def make_recurrent_groups(block_stride: int, group_cls: type[KVCacheGroup] = KVCacheGroup):
             grouped_names = [
                 chunk
                 for (page_bytes, _), names in recurrent_buckets.items()
                 for chunk in _split_recurrent_bucket(names, page_bytes, block_stride)
             ]
-            return [KVCacheGroup.from_layers({name: layers[name] for name in names}) for names in grouped_names]
+            return [group_cls.from_layers({name: layers[name] for name in names}) for names in grouped_names]
 
         if vllm_config.cache_config.kv_cache_layout is None:
             # Before the physical layout is resolved, keep Core's sparse groups
@@ -244,19 +249,49 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
             alignment,
         )
 
+        # Local Resident and recurrent budgets apply even if only one Indexer page fits.
+        can_pack = source_group.block_size == indexer_group.block_size and _can_pack_indexer(
+            vllm_config, indexer_group, recurrent_buckets
+        )
+        resident_cls = _LocalResidentGroup if can_pack else KVCacheGroup
+        state_cls: type[KVCacheGroup] = KVCacheGroup
+        scoring_config = vllm_config
+        if can_pack and vllm_config.cache_config.enable_prefix_caching:
+            state_cls = _HiSparseMambaGroup
+            scoring_config = _with_native_block_size(vllm_config, indexer_group.block_size)
+
         def make_candidate_groups(block_stride: int):
-            packed_pages = _repack_hisparse_page_groups(page_runs, page_entries, block_stride)
-            return [source_group, indexer_group, *packed_pages, *make_recurrent_groups(block_stride)]
+            packed_pages = _repack_hisparse_page_groups(page_runs, page_entries, block_stride, resident_cls)
+            return [source_group, indexer_group, *packed_pages, *make_recurrent_groups(block_stride, state_cls)]
 
         scoring_builder = builder or kv_cache_planning.DefaultKVCacheConfigBuilder()
         # Core scores actual device memory use. Sorting prefers the smaller
         # candidate stride when two layouts have the same score.
-        return min(
+        groups = min(
             (make_candidate_groups(stride) for stride in sorted(candidate_strides)),
             key=lambda groups: kv_cache_planning._max_memory_usage_bytes_from_groups(
-                scoring_builder, vllm_config, groups
+                scoring_builder, scoring_config, groups
             ),
         )
+        if not can_pack:
+            return groups
+
+        # Fill only the slack in the selected device stride. Widening it
+        # can increase recurrent padding and force an early Hot allocation.
+        stride = kv_cache_planning._pool_bytes_per_block_from_builder(scoring_builder, scoring_config, groups)
+        spec = next(iter(indexer_specs))
+        alignment = spec.get_block_stride_alignment()
+        # Each native page must start at an aligned offset within the slab.
+        pages = next(n for n in range(stride // indexer_group.page_size_bytes, 0, -1) if stride % (n * alignment) == 0)
+        if pages > 1:
+            # An APC hit must leave room for the other device groups in the selected layout.
+            other_blocks = sum(g.max_allocated_blocks_per_request(scoring_config) for g in groups[2:])
+            groups[1] = _pack_indexer_group(indexer_group, pages, other_blocks)
+        elif spec.block_table_block_size not in (None, indexer_group.block_size):
+            # Hybrid resizing can leave the old table span on a single native page too.
+            native = replace(spec, block_table_block_size=indexer_group.block_size)
+            groups[1] = replace(indexer_group, kv_cache_specs=dict.fromkeys(indexer_group.layer_names, native))
+        return groups
 
 
 class PooledSFAHiSparseLayout(HiSparseLayout):
@@ -429,7 +464,19 @@ def _get_candidate_block_strides(
     return candidates
 
 
-def _repack_hisparse_page_groups(page_runs: list[list[_PageUnit]], page_entries, block_stride: int):
+class _LocalResidentGroup(KVCacheGroup):
+    """Include pinned pages that overlap the next chunk in the device budget."""
+
+    def max_allocated_blocks_per_request(self, vllm_config: VllmConfig) -> int:
+        # TODO: Drop this override when Core sizes the in-flight window
+        # with the tail kept by HiSparseCoordinator._iter_releasable_pages.
+        window = super().max_allocated_blocks_per_request(vllm_config)
+        return min(window + ACTIVE_TAIL_PAGES, cdiv(vllm_config.model_config.max_model_len, self.block_size))
+
+
+def _repack_hisparse_page_groups(
+    page_runs: list[list[_PageUnit]], page_entries, block_stride: int, resident_group: type[KVCacheGroup] = KVCacheGroup
+):
     """Build Resident and Hot groups from the same partitions."""
     partitions: list[list[str]] = []
     for run in page_runs:
@@ -446,7 +493,78 @@ def _repack_hisparse_page_groups(page_runs: list[list[_PageUnit]], page_entries,
 
     groups = []
     for suffix in _HISPARSE_PAGE_SUFFIXES:
+        group_cls = resident_group if suffix == HISPARSE_DEVICE_SUFFIX else KVCacheGroup
         for partition in partitions:
             group_entries = {name + suffix: page_entries[name + suffix] for name in partition}
-            groups.append(KVCacheGroup.from_layers(group_entries, enable_kv_transfer=False))
+            groups.append(group_cls.from_layers(group_entries, enable_kv_transfer=False))
     return groups
+
+
+def _with_native_block_size(vllm_config: VllmConfig, block_size: int) -> VllmConfig:
+    # TODO: Drop this workaround when Core sizes the decode hold from the
+    # scheduler block (vllm#70838). The global size may still be the
+    # pre-HiSparse hybrid block even after all groups use native pages.
+    if vllm_config.cache_config.block_size == block_size:
+        return vllm_config
+    config = copy(vllm_config)
+    config.cache_config = copy(vllm_config.cache_config)
+    config.cache_config.block_size = block_size
+    return config
+
+
+class _HiSparseMambaGroup(KVCacheGroup):
+    """All local groups use the native page for checkpoint alignment."""
+
+    def max_allocated_blocks_per_request(self, vllm_config: VllmConfig) -> int:
+        # Core can also score the selected groups with the original config.
+        return super().max_allocated_blocks_per_request(_with_native_block_size(vllm_config, self.block_size))
+
+
+def _can_pack_indexer(
+    vllm_config: VllmConfig, group: KVCacheGroup, recurrent_buckets: Collection[tuple[int, KVCacheLayerConfig]]
+) -> bool:
+    transfer = vllm_config.kv_transfer_config
+    cache = vllm_config.cache_config
+    # TODO: Keep Indexer pages local until transfer supports blocks_per_slab.
+    # Core currently budgets offload for a whole slab per logical page.
+    if transfer is not None and transfer.connector_names() != ["HiSparseConnector"]:
+        return False
+    # _HiSparseMambaGroup budgets checkpoints on the native page boundary.
+    if cache.enable_prefix_caching and any(
+        entry.manager_cls is not MambaManager or entry.spec.block_size != group.block_size
+        for _, entry in recurrent_buckets
+    ):
+        return False
+    # Replacing a FullAttentionManager subclass would discard its policy.
+    # _split_indexer_pages creates BLHNC views using the first layer's C8 spec.
+    specs = iter(group.kv_cache_specs.values())
+    spec = next(specs)
+    return (
+        group.manager_cls is FullAttentionManager
+        and cache.get_resolved_kv_cache_layout() == KVCacheLayout.BLHNC
+        and isinstance(spec, AscendSFAIndexerCacheSpec)
+        and spec.cache_sparse_li_c8
+        and spec.indexer_cp_size == 1
+        and spec.tokens_per_state == 1
+        and all(other == spec for other in specs)
+    )
+
+
+def _pack_indexer_group(group: KVCacheGroup, pages: int, other_blocks: int) -> PackedIndexerGroup:
+    """Keep native table entries even if hybrid alignment previously enlarged the block."""
+    spec = next(iter(group.kv_cache_specs.values()))
+    assert isinstance(spec, AscendSFAIndexerCacheSpec)
+    # mypy --follow-imports skip cannot see the inherited stride field.
+    packed = replace(  # type: ignore[call-arg]
+        spec,
+        block_table_block_size=group.block_size,
+        block_stride_alignment=spec.get_block_stride_alignment() * pages,
+    )
+    return PackedIndexerGroup(
+        kv_cache_specs=dict.fromkeys(group.layer_names, packed),
+        manager_config=IndexerManager.config(blocks_per_slab=pages, other_blocks=other_blocks),
+        block_size=group.block_size,
+        dcp_sharded=group.dcp_sharded,
+        enable_kv_transfer=group.enable_kv_transfer,
+        role=group.role,
+    )
