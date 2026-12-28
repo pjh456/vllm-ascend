@@ -100,6 +100,12 @@ env_variables: dict[str, Callable[[], Any]] = {
     # keep the torch pin_memory path; "1": require hugetlb and fail otherwise;
     # "0": disable. Default: auto. Valid values: auto, 1, 0. Not sensitive.
     "VLLM_ASCEND_HISPARSE_HUGETLB": lambda: os.getenv("VLLM_ASCEND_HISPARSE_HUGETLB", "auto"),
+    # Disable the fused pure-spec PLE decode metadata Triton fast path and fall
+    # back to the upstream PyTorch metadata builder. "1": disabled, "0":
+    # enabled; unset or empty keeps it enabled. Not sensitive (boolean switch).
+    "VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST": lambda: _bool_env(
+        "VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST", False
+    ),
 }
 
 # end-env-vars-definition
