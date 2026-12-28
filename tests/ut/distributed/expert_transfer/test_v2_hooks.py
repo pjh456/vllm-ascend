@@ -82,6 +82,9 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
             "gather_batch_req_state",
             "shutdown",
             "_maybe_send_draft_kv",
+            # shutdown() releases host offload owners through these helpers.
+            "_collect_host_offload_owners",
+            "release_host_offload",
         },
         Parent,
         {
