@@ -61,6 +61,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     LAYERWISE_REUSE_BACKING_BYTES,
     get_layerwise_reuse_backing_bytes,
 )
+from vllm_ascend.hisparse.c8 import restore_c8_indexer_pages
 from vllm_ascend.hisparse.layout import get_hisparse_layout
 from vllm_ascend.hisparse.utils import is_hisparse_enabled
 from vllm_ascend.models.deepseek_v4.cache_config import (
@@ -98,6 +99,7 @@ from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
     paired_sfa_pool_bytes,
 )
 from vllm_ascend.models.qwen4_exp.cache_config import (
+    get_qsa_hisparse_kv_cache_groups,
     get_qwen4_exp_kv_cache_config,
     get_qwen4_exp_kv_cache_groups,
     get_qwen4_exp_pool_bytes_per_block,
@@ -285,8 +287,17 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
     def _get_native_groups(self, vllm_config, configs):
         if is_hisparse_enabled(vllm_config):
-            layout = get_hisparse_layout(tuple(config.spec for config in configs.values()))
-            hisparse_groups = layout.make_groups(vllm_config, configs, builder=self)
+            qsa_groups = (
+                get_qsa_hisparse_kv_cache_groups(vllm_config, configs) if is_qsa_hisparse_enabled(vllm_config) else None
+            )
+            if qsa_groups is not None:
+                # Mixed C8 target / BF16 draft page sizes only fit the
+                # heterogeneous QSA planner; the generic layout keeps one
+                # page size per group.
+                hisparse_groups = restore_c8_indexer_pages(qsa_groups, configs)
+            else:
+                layout = get_hisparse_layout(tuple(config.spec for config in configs.values()))
+                hisparse_groups = layout.make_groups(vllm_config, configs, builder=self)
             hisparse_groups = preserve_qsa_pd_indexer_pages(vllm_config, hisparse_groups, configs)
             if is_qsa_hisparse_enabled(vllm_config):
                 from vllm_ascend.models.qwen4_exp.hisparse_indexer import compact_qsa_hisparse_indexer
@@ -336,7 +347,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
     def get_kv_cache_config_from_groups(self, vllm_config, kv_cache_groups, num_blocks) -> KVCacheConfig:
         if is_qsa_hisparse_enabled(vllm_config):
-            # Core places the Host, device and dense MTP groups together.
+            # Core places the Host, device, hot and MTP draft groups together;
+            # heterogeneous grouping folds draft layers into the HiSparse
+            # groups, so no separate dense MTP tensor is placed here.
             config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
             config.scheduler_metadata_fields = ()
             return config

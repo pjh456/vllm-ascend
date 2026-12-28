@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import regex as re
 from vllm.config import VllmConfig
@@ -478,7 +478,198 @@ def is_qsa_hisparse_enabled(vllm_config: VllmConfig) -> bool:
     if vllm_config.attention_config.hisparse_config is None:
         return False
     model_config = vllm_config.model_config
-    return model_config is not None and model_config.hf_config.model_type == "qwen4_exp"
+    return model_config is not None and model_config.hf_config.model_type in ("qwen4_exp", "qwen4_exp_mtp")
+
+
+def _smallest_aligned_slab_divisor(slab_bytes: int, min_bytes: int, alignment: int, factor: int) -> int | None:
+    if slab_bytes % factor:
+        return None
+    quotient = slab_bytes // factor
+    best: int | None = None
+    for div in range(1, math.isqrt(quotient) + 1):
+        if quotient % div:
+            continue
+        for cand in (div, quotient // div):
+            if cand >= min_bytes and cand % alignment == 0 and (best is None or cand < best):
+                best = cand
+    return best
+
+
+def get_qsa_hisparse_kv_cache_groups(
+    vllm_config: VllmConfig, layer_configs: dict[str, KVCacheLayerConfig]
+) -> list[KVCacheGroup] | None:
+    """Lay out QSA HiSparse groups when target and MTP draft layers mix page sizes."""
+    if not is_qsa_hisparse_enabled(vllm_config):
+        return None
+
+    from vllm.v1.core.kv_cache_planning import _get_kv_cache_bytes_per_block, get_kv_cache_groups
+    from vllm.v1.core.single_type_kv_cache_manager import HiSparseHostManager
+    from vllm.v1.hisparse.layout import (
+        _INDEXER_PAGE_ALIGNMENT,
+        HISPARSE_DEVICE_SUFFIX,
+        HISPARSE_HOT_SUFFIX,
+        _partition_hisparse_specs,
+        get_hisparse_layers,
+        get_hisparse_page_layer_configs,
+    )
+    from vllm.v1.kv_cache_interface import (
+        HiSparsePageSpec,
+        KVCacheGroup,
+        KVCacheGroupRole,
+        ManagerConfig,
+    )
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    sparse_layers = get_hisparse_layers(layer_configs)
+    if not sparse_layers:
+        return None
+    source_specs, indexer_specs = _partition_hisparse_specs({name: lc.spec for name, lc in sparse_layers.items()})
+    source_keys = {
+        (spec.page_size_bytes, spec.block_stride_alignment, sparse_layers[name].is_draft)
+        for name, spec in source_specs.items()
+    }
+    indexer_sizes = {spec.page_size_bytes for spec in indexer_specs.values()}
+    if len(source_keys) <= 1 and len(indexer_sizes) <= 1:
+        return None
+
+    if len({spec.block_size for spec in indexer_specs.values()}) != 1:
+        raise ValueError("HiSparse requires one indexer block size.")
+    other_specs = {
+        name: lc
+        for name, lc in layer_configs.items()
+        if name not in sparse_layers and not isinstance(lc.spec, HiSparsePageSpec)
+    }
+    regular_groups = get_kv_cache_groups(vllm_config, other_specs) if other_specs else []
+    block_bytes = max((g.page_size_bytes for g in regular_groups), default=0)
+    page_layer_configs = get_hisparse_page_layer_configs(vllm_config, sparse_layers)
+
+    raw_indexer_bytes = sum(spec.page_size_bytes for spec in indexer_specs.values())
+    raw_pages_per_block = max(block_bytes // raw_indexer_bytes, 1)
+    hot_group_page_limit = max(block_bytes, raw_indexer_bytes * raw_pages_per_block)
+
+    hot_units: list[list[tuple[str, AttentionSpec]]] = []
+    for layer_name, layer_spec in source_specs.items():
+        if layer_spec.is_index_group_leader or not hot_units:
+            hot_units.append([])
+        hot_units[-1].append((layer_name, layer_spec))
+
+    device_groups: list[KVCacheGroup] = []
+    hot_groups: list[KVCacheGroup] = []
+
+    def unit_compat_key(unit: list[tuple[str, AttentionSpec]]) -> tuple[Any, ...]:
+        first_name, first_spec = unit[0]
+        return (first_spec.page_size_bytes, first_spec.block_stride_alignment, sparse_layers[first_name].is_draft)
+
+    def append_hot_group(layers: list[tuple[str, AttentionSpec]]) -> None:
+        for suffix, groups in (
+            (HISPARSE_DEVICE_SUFFIX, device_groups),
+            (HISPARSE_HOT_SUFFIX, hot_groups),
+        ):
+            groups.append(
+                KVCacheGroup.from_layers(
+                    {f"{name}{suffix}": page_layer_configs[f"{name}{suffix}"] for name, _ in layers},
+                    enable_kv_transfer=False,
+                )
+            )
+
+    current: list[tuple[str, AttentionSpec]] = []
+    current_page = 0
+    current_key: tuple[Any, ...] | None = None
+    for unit in hot_units:
+        unit_page = sum(spec.page_size_bytes for _, spec in unit)
+        key = unit_compat_key(unit)
+        if current and (key != current_key or current_page + unit_page > hot_group_page_limit):
+            append_hot_group(current)
+            current = []
+            current_page = 0
+        current.extend(unit)
+        current_page += unit_page
+        current_key = key
+    if current:
+        append_hot_group(current)
+
+    base_indexer_group = KVCacheGroup.from_layers(
+        {name: sparse_layers[name] for name in indexer_specs},
+        enable_kv_transfer=True,
+        role=KVCacheGroupRole.HISPARSE_INDEXER,
+    )
+    non_indexer_device_groups = [*device_groups, *hot_groups, *regular_groups]
+    cache_config = vllm_config.cache_config
+    layout = (
+        cache_config.get_resolved_kv_cache_layout() if cache_config.kv_cache_layout is not None else KVCacheLayout.BLNHC
+    )
+
+    pages_per_block = 1
+    padded_strides: dict[KVCacheSpec, int] | None = None
+    base_indexer_block_size = next(iter(indexer_specs.values())).block_size
+    if not layout.is_block_outermost:
+        pages_per_block = raw_pages_per_block
+    else:
+        slab_stride = _get_kv_cache_bytes_per_block([base_indexer_group, *non_indexer_device_groups], layout)
+        distinct_indexers = tuple(dict.fromkeys(indexer_specs.values()))
+        # AscendQSACompressedKeyBackend supports [512, 128] kernel block sizes.
+        # When base pages are 128 tokens, a 4x multiple selects 512-token kernel
+        # pages and requires 4 * page_stride | slab_stride; otherwise 128-token
+        # pages only require page_stride | slab_stride. When base pages are
+        # already >= 512 tokens, any multiple keeps 512-token kernel pages.
+        sub_512_base = base_indexer_block_size < 512
+        factors = (4, 1) if sub_512_base else (1,)
+        for factor in factors:
+            candidate_strides: dict[KVCacheSpec, int] = {}
+            for spec in distinct_indexers:
+                align = math.lcm(_INDEXER_PAGE_ALIGNMENT, spec.get_block_stride_alignment())
+                stride = _smallest_aligned_slab_divisor(slab_stride, spec.page_size_bytes, align, factor)
+                if stride is None:
+                    break
+                candidate_strides[spec] = stride
+            else:
+                step_bytes = sum(candidate_strides[spec] for spec in indexer_specs.values())
+                max_pages = slab_stride // step_bytes
+                if factor == 4:
+                    cand_pages = (max_pages // 4) * 4
+                elif sub_512_base:
+                    cand_pages = max_pages - (1 if max_pages % 4 == 0 else 0)
+                else:
+                    cand_pages = max_pages
+                if cand_pages > pages_per_block:
+                    pages_per_block = cand_pages
+                    padded_strides = candidate_strides
+
+    indexer_group = KVCacheGroup.from_layers(
+        {
+            name: replace(
+                sparse_layers[name],
+                spec=replace(
+                    spec.copy_with_new_block_size(spec.block_size * pages_per_block),
+                    page_size_padded=(
+                        padded_strides[spec] * pages_per_block
+                        if padded_strides is not None and pages_per_block > 1
+                        else None
+                    ),
+                    block_stride_alignment=(
+                        padded_strides[spec]
+                        if padded_strides is not None and pages_per_block > 1
+                        else spec.block_stride_alignment
+                    ),
+                ),
+            )
+            for name, spec in indexer_specs.items()
+        },
+        enable_kv_transfer=True,
+        role=KVCacheGroupRole.HISPARSE_INDEXER,
+    )
+    source_group = KVCacheGroup.from_layers(
+        {
+            name: replace(
+                sparse_layers[name],
+                manager_config=ManagerConfig(HiSparseHostManager, sparse_layers[name].manager_config.params),
+            )
+            for name in source_specs
+        },
+        host_resident=True,
+        enable_kv_transfer=True,
+    )
+    return [source_group, indexer_group, *device_groups, *hot_groups, *regular_groups]
 
 
 def preserve_qsa_pd_indexer_pages(
@@ -508,8 +699,10 @@ def preserve_qsa_pd_indexer_pages(
 
 
 def validate_qsa_c8_hisparse_transfer(vllm_config: VllmConfig) -> None:
-    """C8 QSA can import its Host Source only through the Decode-side Pull adapter."""
+    """C8 QSA supports colocated HiSparseConnector or Decode-side Mooncake MemFabric Pull."""
     transfer = getattr(vllm_config, "kv_transfer_config", None)
+    if transfer is not None and transfer.kv_connector == "HiSparseConnector" and transfer.kv_role == "kv_both":
+        return
     if transfer is not None and transfer.kv_connector == "MultiConnector" and transfer.kv_role == "kv_consumer":
         children = transfer.kv_connector_extra_config.get("connectors", ())
         consumer = {child.get("kv_connector"): child for child in children if child.get("kv_role") == "kv_consumer"}
@@ -751,6 +944,7 @@ __all__ = [
     "QSA_COMPRESSED",
     "QSA_MAIN",
     "QSA_RAW",
+    "get_qsa_hisparse_kv_cache_groups",
     "get_qwen4_exp_kv_cache_config",
     "get_qwen4_exp_kv_cache_groups",
     "get_qwen4_exp_pool_bytes_per_block",

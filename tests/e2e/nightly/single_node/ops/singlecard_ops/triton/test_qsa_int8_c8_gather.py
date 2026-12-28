@@ -243,3 +243,41 @@ def test_qsa_int8_c8_pack_rows_smoke() -> None:
     assert keys.shape == (1, GBSA_PAGE_SIZE, HEADS, DIM)
     assert values.shape == keys.shape
     assert scales.shape == (1, HEADS, GBSA_PAGE_SIZE)
+
+
+@torch.inference_mode()
+def test_qsa_int8_c8_fused_strided_all_valid_and_expand_tiled(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_ascend.models.qwen4_exp.hisparse import _expand_decode_indices
+    from vllm_ascend.ops.triton.qwen4_exp.qsa_hisparse import expand_qsa_decode_indices
+
+    init_device_properties_triton()
+    pages, page_stride, queries = 8, 136, 4
+    packed = _make_packed(pages, page_stride, 777)
+    layer = _make_layer()
+    gen = torch.Generator().manual_seed(99)
+    valid_pages = torch.randint(0, pages, (queries, WIDTH), generator=gen, dtype=torch.int32)
+    valid_offs = torch.randint(0, GBSA_PAGE_SIZE, (queries, WIDTH), generator=gen, dtype=torch.int32)
+    padded = torch.full((queries, 2560), -1, dtype=torch.int32)
+    padded[:, :WIDTH] = valid_pages * page_stride + valid_offs
+    physical = padded.npu()[:, :WIDTH]
+    query = (torch.randn((queries, 16, DIM), generator=gen, dtype=torch.float32) * 0.25).to(torch.bfloat16).npu()
+
+    monkeypatch.setattr(envs, "VLLM_ASCEND_QSA_C8_HISPARSE_FUSED_A2", "0")
+    out_ref = torch.empty_like(query)
+    len_ref = hisparse_c8.attend_resolved_qsa_c8(layer, query, packed, physical, out_ref, allow_fused_gather=True)
+
+    monkeypatch.setattr(envs, "VLLM_ASCEND_QSA_C8_HISPARSE_FUSED_A2", "1")
+    out_fused = torch.empty_like(query)
+    len_fused = hisparse_c8.attend_resolved_qsa_c8(layer, query, packed, physical, out_fused, allow_fused_gather=True)
+    torch.npu.synchronize()
+    torch.testing.assert_close(len_fused, len_ref, rtol=0, atol=0)
+    torch.testing.assert_close(out_fused, out_ref, rtol=0, atol=0)
+
+    # Verify tiled expand_qsa_decode_indices on strided 2560-wide resolver scratch.
+    compact = torch.randint(-2, 4096, (queries, 515), generator=gen, dtype=torch.int32).npu()
+    logical_triton = torch.full((queries, 2560), -1, dtype=torch.int32, device="npu")
+    logical_ref = torch.full((queries, 2560), -1, dtype=torch.int32, device="npu")
+    expand_qsa_decode_indices(compact, logical_triton[:, :WIDTH], 4)
+    logical_ref[:, :WIDTH].copy_(_expand_decode_indices(compact))
+    torch.npu.synchronize()
+    torch.testing.assert_close(logical_triton, logical_ref, rtol=0, atol=0)
