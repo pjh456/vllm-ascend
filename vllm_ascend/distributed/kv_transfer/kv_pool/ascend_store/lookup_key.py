@@ -95,6 +95,17 @@ def lookup_partial_hashes(
     )
     if hit <= hbm_hit_tokens:
         return StoreLookupResult(hit)
+    return StoreLookupResult(hit, resolve_tail_key_boundaries(coordinator, hashes, hit, pool))
+
+
+def resolve_tail_key_boundaries(
+    coordinator: AscendStoreCoordinator,
+    hashes: Sequence[BlockHash],
+    hit: int,
+    pool: ExternalCachedBlockPool,
+) -> tuple[TailKeyBoundary, ...]:
+    """Find the stored key for each group's last recoverable physical page."""
+    hash_block_size = coordinator.hash_block_size
     boundaries = []
     hit_index = hit // hash_block_size - 1
     for group in coordinator.cacheable_group_ids:
@@ -108,7 +119,7 @@ def lookup_partial_hashes(
                 break
         else:
             raise ValueError(f"No recoverable tail value for group {group} at {hit}")
-    return StoreLookupResult(hit, tuple(boundaries))
+    return tuple(boundaries)
 
 
 def validate_shared_groups(description, group_count):
@@ -176,7 +187,7 @@ class LookupKeyClient:
             zmq.REQ,  # type: ignore[attr-defined]
             bind=False,
         )
-        self.socket.setsockopt(zmq.RCVTIMEO, 1000)  # type: ignore[attr-defined]
+        self.socket.setsockopt(zmq.RCVTIMEO, 10000)  # type: ignore[attr-defined]
         self._closed = False
 
     def lookup(

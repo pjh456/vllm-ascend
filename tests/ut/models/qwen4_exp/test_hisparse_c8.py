@@ -120,12 +120,14 @@ def test_fused_c8_decode_fallback_on_a2(monkeypatch):
     from vllm_ascend.device import device_config
     from vllm_ascend.device.hardware import AscendDeviceType
 
-    monkeypatch.setattr(envs, "VLLM_ASCEND_QSA_C8_HISPARSE_FUSED_A2", "0")
+    monkeypatch.setattr(envs, "VLLM_ASCEND_QSA_C8_HISPARSE_FUSED_A2", "1")
     monkeypatch.setattr(device_config, "get_ascend_device_type", lambda: AscendDeviceType.A2)
+    assert hisparse_c8._fused_c8_decode_enabled()
+    monkeypatch.setattr(envs, "VLLM_ASCEND_QSA_C8_HISPARSE_FUSED_A2", "0")
     assert not hisparse_c8._fused_c8_decode_enabled()
     monkeypatch.setattr(envs, "VLLM_ASCEND_QSA_C8_HISPARSE_FUSED_A2", "1")
-    assert hisparse_c8._fused_c8_decode_enabled()
     monkeypatch.setattr(device_config, "get_ascend_device_type", lambda: AscendDeviceType.A3)
+    monkeypatch.setattr(envs, "VLLM_ASCEND_QSA_C8_HISPARSE_FUSED_A2", "0")
     assert hisparse_c8._fused_c8_decode_enabled()
 
 
@@ -431,9 +433,308 @@ def test_run_qsa_hisparse_c8_writes_opaque_rows_and_masks_decode(
     torch.testing.assert_close(output, torch.zeros_like(output))
 
 
+def test_init_and_run_qsa_hisparse_512_aligns_arch22_resolver_and_mixed_batch_fused(monkeypatch):
+    # Mixed batch (1 decode + 1 prefill) with a 512-wide resolver buffer slices
+    # physical back to 7 and still passes allow_fused_gather=True for INT8_C8.
+    fmt = QSAKVCacheFormat.INT8_C8
+    width = qsa_c8_row_width(fmt, 1, 256)
+    resident = torch.empty((2, 128, width // 2), dtype=torch.bfloat16)
+    cache = Mock(all_context_pages_resident=True)
+    cache.write_target.return_value = resident, torch.tensor([0, 1]), 2
+    cache.runtime = SimpleNamespace(host_cache=torch.empty((256, width // 2), dtype=torch.bfloat16))
+    physical_padded = torch.full((1, 512), -1, dtype=torch.int32)
+    physical_padded[0, :7] = torch.tensor([0, 1, 2, 3, 11, -1, -1], dtype=torch.int32)
+    resolve_name = "swap_in" if vllm_version_is("0.35.0") else "resolve_residency"
+    getattr(cache, resolve_name).return_value = physical_padded
+    logical_buf = torch.full((2, 512), -1, dtype=torch.int32)
+    group = Mock(logical_topk_indices=logical_buf)
+    group.physical_kv_cache.return_value = resident
+    group.stage_prefill_rows.return_value = (
+        torch.empty((1, 128, width // 2), dtype=torch.bfloat16),
+        torch.zeros((1, 1), dtype=torch.int32),
+        torch.zeros((1,), dtype=torch.int32),
+    )
+    layer = SimpleNamespace(
+        qsa_kv_format=fmt,
+        _hisparse_triton_decode_indices=False,
+        _hisparse_selection_width=7,
+        index_group=group,
+        hisparse_cache=cache,
+        num_kv_heads=1,
+        head_dim=256,
+        indexer=SimpleNamespace(token_topk=4),
+        fa_v=SimpleNamespace(scale=torch.ones((1, 256))),
+        c8_p_scale=torch.ones((1,)),
+    )
+    metadata = SimpleNamespace(
+        num_actual_tokens=2,
+        num_input_tokens=2,
+        num_decode_tokens=1,
+        num_decodes=1,
+        num_reqs=2,
+        hisparse_for_capture=False,
+        slot_mapping=torch.tensor([0, 1]),
+        block_size=128,
+        req_id_per_token=torch.tensor([0, 1], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+    )
+    indexer_meta = SimpleNamespace(
+        logical_positions=torch.tensor([5, 0], dtype=torch.int32),
+        seq_lens=torch.tensor([6, 1], dtype=torch.int32),
+    )
+    selected = torch.tensor([[0, 11, -1, -1], [0, -1, -1, -1]], dtype=torch.int32)
+    attend_decode = Mock(return_value=torch.tensor([5], dtype=torch.int32))
+    attend_prefill = Mock()
+    monkeypatch.setattr(hisparse, "pack_qsa_c8_rows", Mock(return_value=torch.zeros((2, width), dtype=torch.uint8)))
+    monkeypatch.setattr(hisparse, "_store_qsa_cache_rows", Mock())
+    monkeypatch.setattr(hisparse, "attend_resolved_qsa_c8", attend_decode)
+    monkeypatch.setattr(hisparse, "attend_staged_qsa_c8", attend_prefill)
+    query = torch.zeros((2, 1, 256), dtype=torch.bfloat16)
+    output = torch.ones_like(query)
+    hisparse.run_qsa_hisparse(layer, metadata, indexer_meta, selected, query, query, query, output)
+    # Resolver receives full 512-aligned width with trailing -1s intact.
+    logical_passed = getattr(cache, resolve_name).call_args.kwargs["logical_topk_indices"]
+    assert logical_passed.shape == (1, 512)
+    assert (logical_passed[:, 7:] == -1).all()
+    # Decode attention receives sliced 7-wide physical indices and allow_fused_gather=True even on mixed batch.
+    assert attend_decode.call_args.args[3].shape == (1, 7)
+    assert attend_decode.call_args.kwargs["allow_fused_gather"] is True
+    attend_prefill.assert_called_once()
+
+
 def test_hisparse_metadata_builder_exposes_prepare_step_metadata():
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSAMetadataBuilder
 
     assert hisparse.AscendQSAHiSparseMetadataBuilder.prepare_step_metadata is (
         AscendQSAMetadataBuilder.prepare_step_metadata
     )
+
+
+def test_sparse_pruned_chunked_prefill_staging_bounds_blocks_and_preserves_kv(monkeypatch):
+    from vllm.v1.hisparse.runtime import HiSparsePrefillStagingPlan
+
+    block_size = 128
+    # 3 prefill requests (after 1 decode request), each 300 blocks -> total 900 > 512.
+    # With max_blocks=400, chunks should be [0:1], [1:2], [2:3].
+    chunks = hisparse._plan_prefill_request_chunks(
+        lengths_cpu=torch.tensor([64, 300 * block_size, 300 * block_size, 300 * block_size], dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 1, 3, 5, 7], dtype=torch.int32),
+        num_decodes=1,
+        num_reqs=4,
+        num_decode_tokens=1,
+        block_size=block_size,
+        max_blocks=400,
+    )
+    assert chunks == ((0, 1, 0, 2), (1, 2, 2, 4), (2, 3, 4, 6))
+
+    # Build a synthetic staging plan with 601 blocks (block 0 null + 3x200 unique blocks).
+    # Verify both C8 and BF16 paths chunk and sparse-prune to only referenced blocks
+    # while preserving exact KV data for every selected group, tail, position, and end block.
+    num_reqs = 3
+    cols_per_req = 200
+    total_blocks = 1 + num_reqs * cols_per_req
+    block_table = torch.arange(1, total_blocks, dtype=torch.int32).view(num_reqs, cols_per_req)
+    row_ids = torch.arange(total_blocks * block_size, dtype=torch.int32).view(1, -1)
+    row_ids[0, :block_size] = -1
+    dst_rows = torch.arange(total_blocks * block_size, dtype=torch.int32).view(1, -1)
+    miss_mask = (row_ids >= 0).to(torch.int32)
+    gpu_row_ids = torch.full_like(row_ids, -1)
+    # Mark block 5 (req 0 col 4) as GPU-resident to verify gpu_row_ids slicing too.
+    gpu_row_ids[0, 5 * block_size : 6 * block_size] = torch.arange(block_size, dtype=torch.int32)
+    miss_mask[0, 5 * block_size : 6 * block_size] = 0
+    plan = HiSparsePrefillStagingPlan(
+        block_table=block_table,
+        row_ids=row_ids,
+        dst_rows=dst_rows,
+        miss_mask=miss_mask,
+        block_size=block_size,
+        first_request=0,
+        gpu_row_ids=gpu_row_ids,
+    )
+
+    host_kv = torch.arange(total_blocks * block_size * 16, dtype=torch.bfloat16).view(total_blocks, block_size, 16)
+    resident_kv = torch.full((1, block_size, 16), -7.0, dtype=torch.bfloat16)
+
+    def fake_gather(source_cache, sub_plan, resident_cache=None):
+        sub_blocks = sub_plan.row_ids.shape[1] // block_size
+        out = torch.zeros((sub_blocks, block_size, source_cache.shape[-1]), dtype=source_cache.dtype)
+        flat_src = source_cache.view(-1, source_cache.shape[-1])
+        flat_out = out.view(-1, source_cache.shape[-1])
+        rids = sub_plan.row_ids[0]
+        mmask = sub_plan.miss_mask[0].bool()
+        valid_host = mmask & (rids >= 0)
+        flat_out[valid_host] = flat_src[rids[valid_host].long()]
+        if sub_plan.gpu_row_ids is not None and resident_cache is not None:
+            gids = sub_plan.gpu_row_ids[0]
+            valid_gpu = gids >= 0
+            flat_out[valid_gpu] = resident_cache.view(-1, source_cache.shape[-1])[gids[valid_gpu].long()]
+        return out
+
+    # Req 0 selects group 4*32=128 (col 4 -> block 5 GPU-resident) and tail in col 10 (block 11).
+    # Req 1 selects group 7*32=224 (col 7 -> block 208).
+    # Req 2 selects group 2*32=64 (col 2 -> block 403).
+    selected = torch.tensor(
+        [
+            [4 * 32, 10 * block_size + 1, -1, -1],
+            [4 * 32 + 1, -1, -1, -1],
+            [7 * 32, -1, -1, -1],
+            [7 * 32, -1, -1, -1],
+            [2 * 32, -1, -1, -1],
+            [2 * 32, -1, -1, -1],
+        ],
+        dtype=torch.int32,
+    )
+    positions = torch.tensor(
+        [
+            199 * block_size,
+            199 * block_size + 1,
+            199 * block_size,
+            199 * block_size + 1,
+            199 * block_size,
+            199 * block_size + 1,
+        ],
+        dtype=torch.int32,
+    )
+    seq_lens = torch.tensor([200 * block_size] * 3, dtype=torch.int32)
+    req_chunks = ((0, 1, 0, 2), (1, 3, 2, 6))
+
+    cache = Mock()
+    cache.view = SimpleNamespace(cache=resident_kv, block_size=block_size)
+    cache.block_table = torch.zeros((3, 1), dtype=torch.int32)
+    cache.ensure_prefill_gpu_sources = Mock()
+    cache.write_target.return_value = resident_kv, torch.empty(0, dtype=torch.int64), 0
+    cache.runtime = SimpleNamespace(host_cache=host_kv.view(-1, 16), gather_prefill_cache=Mock(side_effect=fake_gather))
+    group = Mock()
+    metadata = SimpleNamespace(
+        num_actual_tokens=6,
+        num_decode_tokens=0,
+        num_decodes=0,
+        num_reqs=3,
+        hisparse_for_capture=False,
+        slot_mapping=torch.empty(0, dtype=torch.int64),
+        block_size=block_size,
+        req_id_per_token=torch.tensor([0, 0, 1, 1, 2, 2], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 2, 4, 6], dtype=torch.int32),
+        prefill=SimpleNamespace(host_staging_plan=plan),
+        prefill_req_chunks=req_chunks,
+    )
+    indexer_meta = SimpleNamespace(logical_positions=positions, seq_lens=seq_lens)
+    layer = SimpleNamespace(
+        qsa_kv_format=QSAKVCacheFormat.BF16,
+        index_group=group,
+        hisparse_cache=cache,
+        num_kv_heads=1,
+        head_dim=8,
+        indexer=SimpleNamespace(token_topk=4),
+    )
+
+    bf16_calls = []
+
+    def fake_gbsa(q, k, v, compact, table, req_ids, pos, lens, out):
+        bf16_calls.append((q.shape[0], k.shape[0], table.clone(), req_ids.clone(), k.clone(), v.clone()))
+        out.fill_(float(len(bf16_calls)))
+
+    monkeypatch.setattr(hisparse, "qsa_gbsa_attention", fake_gbsa)
+    query = torch.zeros((6, 1, 8), dtype=torch.bfloat16)
+    output = torch.zeros_like(query)
+    hisparse.run_qsa_hisparse(layer, metadata, indexer_meta, selected, query, query, query, output)
+
+    cache.ensure_prefill_gpu_sources.assert_called_once_with(plan, 0)
+    assert len(bf16_calls) == 2
+    # Chunk 0 (req 0): null(0) + col 4 (block 5, GPU) + col 10 (block 11) + col 199 (block 200) = 4 blocks!
+    assert bf16_calls[0][0] == 2
+    assert bf16_calls[0][1] == 4
+    tbl0, reqs0, k0, v0 = bf16_calls[0][2], bf16_calls[0][3], bf16_calls[0][4], bf16_calls[0][5]
+    assert reqs0.tolist() == [0, 0]
+    # Col 4 came from resident_kv (-7.0), col 10 came from host_kv[11].
+    torch.testing.assert_close(k0[tbl0[0, 4]], torch.full((block_size, 1, 8), -7.0, dtype=torch.bfloat16))
+    expected_b11 = host_kv[11].view(block_size, 1, 16)
+    torch.testing.assert_close(k0[tbl0[0, 10]], expected_b11[..., :8])
+    torch.testing.assert_close(v0[tbl0[0, 10]], expected_b11[..., 8:])
+    # Unreferenced col 1 safely remaps to null block 0.
+    assert int(tbl0[0, 1]) == 0
+
+    # Chunk 1 (reqs 1..2): null(0) + req1(col 7, col 199) + req2(col 2, col 199) = 5 blocks!
+    assert bf16_calls[1][0] == 4
+    assert bf16_calls[1][1] == 5
+    tbl1, reqs1, k1, v1 = bf16_calls[1][2], bf16_calls[1][3], bf16_calls[1][4], bf16_calls[1][5]
+    assert reqs1.tolist() == [0, 0, 1, 1]
+    expected_r1c7 = host_kv[208].view(block_size, 1, 16)
+    expected_r2c2 = host_kv[403].view(block_size, 1, 16)
+    torch.testing.assert_close(k1[tbl1[0, 7]], expected_r1c7[..., :8])
+    torch.testing.assert_close(v1[tbl1[1, 2]], expected_r2c2[..., 8:])
+    assert output[:2].eq(1.0).all() and output[2:].eq(2.0).all()
+
+    # Verify C8 path also chunks and prunes identically.
+    layer.qsa_kv_format = QSAKVCacheFormat.INT8_C8
+    c8_calls = []
+    monkeypatch.setattr(
+        hisparse,
+        "attend_staged_qsa_c8",
+        lambda _l, q, staged, _c, tbl, reqs, _p, _len, out: (
+            c8_calls.append((q.shape[0], staged.shape[0], reqs.tolist())),
+            out.fill_(3.0),
+        ),
+    )
+    hisparse.run_qsa_hisparse(layer, metadata, indexer_meta, selected, query, query, query, output)
+    assert c8_calls == [(2, 4, [0, 0]), (4, 5, [0, 0, 1, 1])]
+    assert output.eq(3.0).all()
+
+    # Single-chunk dense Turn-1 prefill (num_prefill_tokens * 4 >= num_plan_blocks, <= 2048 blocks)
+    # must stay on the direct group.stage_prefill_rows fast path with zero pruning overhead.
+    dense_tokens = 256
+    dense_blocks = 600
+    dense_bt = torch.arange(1, dense_blocks + 1, dtype=torch.int32).view(1, dense_blocks)
+    dense_rids = torch.arange((dense_blocks + 1) * block_size, dtype=torch.int32).view(1, -1)
+    dense_plan = HiSparsePrefillStagingPlan(
+        block_table=dense_bt,
+        row_ids=dense_rids,
+        dst_rows=dense_rids.clone(),
+        miss_mask=torch.ones_like(dense_rids),
+        block_size=block_size,
+        first_request=0,
+    )
+    group_dense = Mock()
+    group_dense.stage_prefill_rows.return_value = (
+        torch.zeros((1, block_size, 16), dtype=torch.bfloat16),
+        dense_bt,
+        torch.zeros(dense_tokens, dtype=torch.int32),
+    )
+    layer_dense = SimpleNamespace(
+        qsa_kv_format=QSAKVCacheFormat.INT8_C8,
+        index_group=group_dense,
+        hisparse_cache=cache,
+        num_kv_heads=1,
+        head_dim=8,
+        indexer=SimpleNamespace(token_topk=4),
+    )
+    meta_dense = SimpleNamespace(
+        num_actual_tokens=dense_tokens,
+        num_decode_tokens=0,
+        num_decodes=0,
+        num_reqs=1,
+        hisparse_for_capture=False,
+        slot_mapping=torch.empty(0, dtype=torch.int64),
+        block_size=block_size,
+        req_id_per_token=torch.zeros(dense_tokens, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, dense_tokens], dtype=torch.int32),
+        prefill=SimpleNamespace(host_staging_plan=dense_plan),
+        prefill_req_chunks=((0, 1, 0, dense_tokens),),
+    )
+    idx_dense = SimpleNamespace(
+        logical_positions=torch.arange(dense_tokens, dtype=torch.int32),
+        seq_lens=torch.tensor([dense_blocks * block_size], dtype=torch.int32),
+    )
+    c8_calls.clear()
+    hisparse.run_qsa_hisparse(
+        layer_dense,
+        meta_dense,
+        idx_dense,
+        torch.zeros((dense_tokens, 4), dtype=torch.int32),
+        torch.zeros((dense_tokens, 1, 8), dtype=torch.bfloat16),
+        torch.zeros((dense_tokens, 1, 8), dtype=torch.bfloat16),
+        torch.zeros((dense_tokens, 1, 8), dtype=torch.bfloat16),
+        torch.zeros((dense_tokens, 1, 8), dtype=torch.bfloat16),
+    )
+    group_dense.stage_prefill_rows.assert_called_once()
+    assert len(c8_calls) == 1

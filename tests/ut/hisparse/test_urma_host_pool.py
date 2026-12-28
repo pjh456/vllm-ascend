@@ -34,6 +34,8 @@ def local_pool(monkeypatch):
     monkeypatch.setattr(runtime.HiSparseHostPool, "allocate", unwrap(runtime.HiSparseHostPool.allocate))
     monkeypatch.setattr(runtime, "allocate_pinned_host_pool", unwrap(runtime.allocate_pinned_host_pool))
     monkeypatch.setattr(core_backend, "get_hisparse_backend", AscendHiSparseBackend)
+    # runtime.py binds the name directly; Core's original path needs it too on CPU.
+    monkeypatch.setattr(runtime, "get_hisparse_backend", AscendHiSparseBackend)
     monkeypatch.setattr(config, "get_current_vllm_config_or_none", lambda: cfg)
     monkeypatch.setattr(host_pool, "triton", NS(cdiv=lambda x, y: (x + y - 1) // y))
     monkeypatch.setattr(torch, "npu", NS(current_device=lambda: 0), raising=False)

@@ -180,13 +180,20 @@ def test_partial_lookup_queries_only_nonlocal_hashes(prompt_len, local, expected
 
     assert result is not None and result.hit_length == expected_hit
     assert result.tail_key_boundaries == (((0, 28), (1, 28)) if expected_hit > local else ())
-    expected_keys = [
+    nonlocal_keys = [
         db._get_key_prefix(group) + metadata.block_hash_to_str(value)
         for group in range(2)
         for value in hashes[local // 4 :]
     ]
-    if expected_keys:
-        exists.assert_called_once_with(expected_keys)
+    if nonlocal_keys:
+        # The Mamba probe scans the probed group's non-local hashes in one RPC
+        # first, then verifies checkpoints and queries the non-Mamba needs.
+        probe_span = hashes[local // 4 :]
+        queried = [key for call in exists.call_args_list for key in call.args[0]]
+        assert queried[: len(probe_span)] == [
+            db._get_key_prefix(1) + metadata.block_hash_to_str(value) for value in probe_span
+        ]
+        assert set(queried) <= set(nonlocal_keys)
     else:
         exists.assert_not_called()
 

@@ -90,6 +90,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Deduplicate replicated GQA KV-head Host DRAM across TP ranks with one
+    # MemFabric-backed writer per KV-head replica group. Default: 1.
+    # Valid values: 0 or 1. This configuration is not sensitive.
+    "VLLM_ASCEND_HISPARSE_DEDUP_KV_HEAD_HOST": lambda: os.getenv("VLLM_ASCEND_HISPARSE_DEDUP_KV_HEAD_HOST", "1"),
 }
 
 # end-env-vars-definition

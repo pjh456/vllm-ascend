@@ -54,7 +54,7 @@ class RecycledGroupInvalidator:
         kernel_config = getattr(worker.vllm_config, "kernel_config", None)
         if (
             not getattr(kernel_config, "enable_jit_warmup", True)
-            or get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5)
+            or get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5)
             or worker.backend.is_current_stream_capturing()
             or worker.kernel_block_size <= 0
             or not worker.leader_runtimes

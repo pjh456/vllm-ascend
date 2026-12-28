@@ -2089,7 +2089,7 @@ class TestLookupKeyClient(unittest.TestCase):
         mock_make_socket.return_value = mock_socket
 
         LookupKeyClient(config)
-        mock_socket.setsockopt.assert_called_once_with(RCVTIMEO, 1000)
+        mock_socket.setsockopt.assert_called_once_with(RCVTIMEO, 10000)
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_lookup_failure_rebuilds_client(self, mock_client_cls):

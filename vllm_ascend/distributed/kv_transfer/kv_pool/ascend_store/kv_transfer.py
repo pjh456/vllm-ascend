@@ -606,6 +606,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         sharded_mamba_group_ids: set[int] | None = None,
         host_memory_group_ids: frozenset[int] = frozenset(),
         num_hash_lookahead_tokens: int = 0,
+        skip_host_groups: bool = False,
+        unsharded_host_groups: bool = False,
     ):
         super().__init__(
             m_store,
@@ -617,6 +619,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             name="KVCacheSendingThread",
         )
         self.host_memory_group_ids = host_memory_group_ids
+        self.skip_host_groups = skip_host_groups
+        self.unsharded_host_groups = unsharded_host_groups
         self.tp_size = tp_size
         self.pcp_rank = pcp_rank
         self.pcp_size = pcp_size
@@ -918,20 +922,44 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         current_event = req_meta.current_event
         # A boundary value is a complete physical page/checkpoint, keyed by
         # its logical hash boundary. Never slice a head-major page by bytes.
-        boundary_values = {}
+        host_memory_group_ids = getattr(self, "host_memory_group_ids", frozenset())
+        skip_host_groups = getattr(self, "skip_host_groups", False)
+        unsharded_host_groups = getattr(self, "unsharded_host_groups", False)
+        sharded_mamba_group_ids = getattr(self, "sharded_mamba_group_ids", frozenset())
+        has_replication = (
+            getattr(self, "put_step", 1) > 1 or getattr(self, "pcp_size", 1) > 1 or getattr(self, "dcp_size", 1) > 1
+        )
+        boundary_values: dict[str, tuple[list[int], list[int], MemoryLocation | None]] = {}
         assert req_meta.boundary_puts is not None
         for group, block, boundary in req_meta.boundary_puts:
+            if skip_host_groups and group in host_memory_group_ids:
+                continue
             if block <= 0 or boundary <= 0 or boundary % self.token_database.hash_block_size:
                 raise ValueError("Invalid Core boundary-state handoff")
             index = boundary // self.token_database.hash_block_size - 1
             if index >= len(req_meta.block_hashes):
                 raise ValueError("Boundary state has no committed hash")
+            if (
+                has_replication
+                and group not in sharded_mamba_group_ids
+                and not (unsharded_host_groups and group in host_memory_group_ids)
+            ):
+                shard_rank, shard_size = self.block_write_sharding(group)
+                if shard_size > 1 and (index % shard_size) != shard_rank:
+                    continue
             key = self.token_database._get_key_prefix(group) + block_hash_to_str(req_meta.block_hashes[index])
             page = self._get_block_size(group)
             addrs, sizes, _ = self._prepare_value(0, page, [], kv_cache_group_id=group, block_id=block)
             if not addrs or len(addrs) != len(sizes):
                 raise ValueError("Boundary state has no transferable buffers")
-            boundary_values[key] = (addrs, sizes)
+            memory_location = (
+                (MemoryLocation.HOST if group in host_memory_group_ids else MemoryLocation.DEVICE)
+                if host_memory_group_ids
+                else None
+            )
+            boundary_values[key] = (addrs, sizes, memory_location)
+        if not boundary_values:
+            return True
         keys = list(boundary_values)
         missing_indices = self._get_missing_indices(keys, req_id=req_meta.req_id)
         if missing_indices is None:
@@ -941,17 +969,34 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         if current_event is not None:
             current_event.synchronize()
         keys = [keys[index] for index in missing_indices]
-        adds = [boundary_values[key][0] for key in keys]
-        sizes = [boundary_values[key][1] for key in keys]
-        # Boundary keys belong to the same conversation as normal saves,
-        # so keep session affinity for their placement as well.
-        session_ids = [req_meta.affinity_session_id] * len(keys)
-        result = self.m_store.put(keys, adds, sizes, session_ids)
-        if isinstance(result, list):
-            if len(result) != len(keys) or not all(result):
+        if not host_memory_group_ids:
+            adds = [boundary_values[key][0] for key in keys]
+            sizes = [boundary_values[key][1] for key in keys]
+            # Boundary keys belong to the same conversation as normal saves,
+            # so keep session affinity for their placement as well.
+            session_ids = [req_meta.affinity_session_id] * len(keys)
+            result = self.m_store.put(keys, adds, sizes, session_ids)
+            if isinstance(result, list):
+                if len(result) != len(keys) or not all(result):
+                    return False
+            elif result is False:
                 return False
-        elif result is False:
-            return False
+            return True
+        for location in (MemoryLocation.HOST, MemoryLocation.DEVICE):
+            loc_keys = [key for key in keys if boundary_values[key][2] is location]
+            if not loc_keys:
+                continue
+            adds = [boundary_values[key][0] for key in loc_keys]
+            sizes = [boundary_values[key][1] for key in loc_keys]
+            session_ids = [req_meta.affinity_session_id] * len(loc_keys)
+            result = self.m_store.put(loc_keys, adds, sizes, session_ids, memory_location=location)
+            if result is None:
+                return False
+            if isinstance(result, list):
+                if len(result) != len(loc_keys) or not all(result):
+                    return False
+            elif result is False:
+                return False
         return True
 
     def _build_cpu_stored_events(
@@ -1112,6 +1157,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
 
         group_ids = self.token_database.project_group_ids(req_meta.kv_cache_group_ids or [0])
         for group_id in group_ids:
+            if self.skip_host_groups and group_id in self.host_memory_group_ids:
+                continue
             group_block_size = self._get_block_size(group_id)
 
             group_store_mask = (
@@ -1136,8 +1183,11 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             ) -> bool:
                 return not should_skip(start, start + group_block_size, save_start)
 
-            if group_id in self.sharded_mamba_group_ids:
-                # Each TP/PCP rank saves its own head shard for every candidate checkpoint.
+            if group_id in self.sharded_mamba_group_ids or (
+                self.unsharded_host_groups and group_id in self.host_memory_group_ids
+            ):
+                # Each TP/PCP rank saves its own head shard for every candidate checkpoint,
+                # and shared-host KV-head leaders publish all blocks of their KV head.
                 shard_rank, shard_size = 0, 1
             else:
                 shard_rank, shard_size = self.block_write_sharding(group_id)
@@ -1310,6 +1360,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
         worker: Any = None,
         record_operation: Callable[[str, float, int], None] | None = None,
         host_memory_group_ids: frozenset[int] = frozenset(),
+        skip_host_groups: bool = False,
     ):
         super().__init__(
             m_store,
@@ -1321,6 +1372,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
             name="KVCacheStoreRecvingThread",
         )
         self.host_memory_group_ids = host_memory_group_ids
+        self.skip_host_groups = skip_host_groups
         self._invalid_block_ids = invalid_block_ids if invalid_block_ids is not None else set()
         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
         self.worker = worker
@@ -1402,6 +1454,8 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
             load_masks = self.token_database.load_mask(req_meta.block_hashes, token_len)
             tail_boundaries = {boundary.group_id: boundary.num_tokens for boundary in load_spec.tail_key_boundaries}
             for group_id in group_ids:
+                if self.skip_host_groups and group_id in self.host_memory_group_ids:
+                    continue
                 block_ids = req_meta.block_ids_by_group[group_id]
                 group_block_size = self._get_block_size(group_id)
                 mask_num = load_spec.vllm_cached_tokens // group_block_size * group_block_size

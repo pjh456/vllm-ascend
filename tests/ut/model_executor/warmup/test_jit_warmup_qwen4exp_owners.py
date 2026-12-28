@@ -52,10 +52,12 @@ def test_lightning_v2_prepare_registration_gate_and_window():
         assert lv2.register_qsa_lightning_v2_warmup(1.5) is False  # type: ignore[arg-type]
     assert len(registry) == 0
 
-    with patch.object(torch, "empty", side_effect=AssertionError("registration must be metadata-only")):
-        with registry.activate():
-            assert lv2.register_qsa_lightning_v2_warmup(16) is True
-            assert lv2.register_qsa_lightning_v2_warmup(16) is True
+    with (
+        patch.object(torch, "empty", side_effect=AssertionError("registration must be metadata-only")),
+        registry.activate(),
+    ):
+        assert lv2.register_qsa_lightning_v2_warmup(16) is True
+        assert lv2.register_qsa_lightning_v2_warmup(16) is True
     assert len(registry) == 1
     assert registry._registrations[lv2._PREPARE_QSA_LIGHTNING_V2_INPUTS_KERNEL] == [((16,), {})]
 
@@ -92,10 +94,12 @@ def test_ple_lookup_keys_and_registration(global_rows):
         assert ple_lookup.register_ple_lookup_warmup(1024, 65536, global_rows=1) is False  # type: ignore[arg-type]
     assert len(registry) == 0
 
-    with patch.object(torch, "empty", side_effect=AssertionError("registration must be metadata-only")):
-        with registry.activate():
-            assert ple_lookup.register_ple_lookup_warmup(1024, 65536, global_rows=global_rows) is True
-            assert ple_lookup.register_ple_lookup_warmup(1024, 65536, global_rows=global_rows) is True
+    with (
+        patch.object(torch, "empty", side_effect=AssertionError("registration must be metadata-only")),
+        registry.activate(),
+    ):
+        assert ple_lookup.register_ple_lookup_warmup(1024, 65536, global_rows=global_rows) is True
+        assert ple_lookup.register_ple_lookup_warmup(1024, 65536, global_rows=global_rows) is True
     assert len(registry) == 1
     assert registry._registrations[owner] == [((1024, 65536, global_rows), {})]
 
@@ -139,10 +143,12 @@ def test_ple_lookup_quantized_keys_and_registration(is_mxfp8, expected_scale_dty
         )
     assert len(registry) == 0
 
-    with patch.object(torch, "empty", side_effect=AssertionError("registration must be metadata-only")):
-        with registry.activate():
-            assert ple_lookup_quantized.register_ple_lookup_quantized_warmup(1024, 65536, is_mxfp8=is_mxfp8) is True
-            assert ple_lookup_quantized.register_ple_lookup_quantized_warmup(1024, 65536, is_mxfp8=is_mxfp8) is True
+    with (
+        patch.object(torch, "empty", side_effect=AssertionError("registration must be metadata-only")),
+        registry.activate(),
+    ):
+        assert ple_lookup_quantized.register_ple_lookup_quantized_warmup(1024, 65536, is_mxfp8=is_mxfp8) is True
+        assert ple_lookup_quantized.register_ple_lookup_quantized_warmup(1024, 65536, is_mxfp8=is_mxfp8) is True
     assert len(registry) == 1
     assert registry._registrations[owner] == [((1024, 65536, is_mxfp8), {})]
 
