@@ -269,6 +269,8 @@ class Qwen4ExpPreparedInputAdapter:
                     comp_kv_rows = int(ckv[0].shape[0])
                 elif isinstance(ckv, torch.Tensor):
                     comp_kv_rows = int(ckv.shape[0])
+            # Layers in the same cache group share one metadata object; the
+            # signature below dedupes per-step preparation across those layers.
             target_key = (
                 id(main),
                 id(raw),
@@ -280,11 +282,13 @@ class Qwen4ExpPreparedInputAdapter:
                 kv_format,
                 _layer_indexer_quant_mode(layer),
                 int(layer.num_heads),
+                int(getattr(layer, "num_kv_heads", 0)),
                 int(layer.head_dim),
                 int(layer.indexer.index_n_heads),
                 int(layer.indexer.index_head_dim),
                 int(layer.indexer.token_topk),
                 int(layer.indexer.compress_ratio),
+                bool(getattr(layer, "is_mtp_qsa", False)),
                 kv_shape,
             )
             if target_key in seen_layer_targets:
