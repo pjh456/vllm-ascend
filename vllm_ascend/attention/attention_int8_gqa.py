@@ -31,6 +31,7 @@ import torch_npu
 from vllm.logger import logger
 from vllm.v1.attention.backend import AttentionType  # type: ignore[import-not-found]
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackendImpl,
     AscendMetadata,
@@ -131,18 +132,21 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._validate_supported_config()
+        self._direct_out = get_ascend_config().enable_qfa_int8_direct_out
         logger.info_once(
             "A3 QFA INT8 KV cache attention enabled (--kv-cache-dtype "
             "int8 with the QK_INT8_DYNAMIC_V_INT8 quant_type); one QFA "
             "call per step for decode and prefill alike. KV written via "
-            "the triton scatter kernels over the packet views."
+            "the triton scatter kernels over the packet views. Direct output: %s.",
+            self._direct_out,
         )
         # Build the constants eagerly so their host-to-device copies happen
         # during module setup instead of inside a graph capture window
         # (aclrtMemcpy is rejected in GLOBAL capture). The helpers below keep
         # the lazy device-change fallback.
         device = torch.device("npu", torch.npu.current_device())
-        self._p_scale = torch.tensor([QFA_INT8_SCALE_LEVEL], dtype=torch.float32, device=device)
+        self._p_scale: torch.Tensor | None = None
+        self._capture_safe_constants(device)
         self._ones_v_scale = torch.ones(self.num_kv_heads, dtype=torch.float32, device=device)
 
     def _validate_supported_config(self) -> None:
@@ -171,9 +175,12 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             )
 
     def _capture_safe_constants(self, device):
-        """p_scale, built once per device."""
+        """Build the scale and optional FlashInfer output placeholder once per device."""
         if self._p_scale is None or self._p_scale.device != device:
             self._p_scale = torch.tensor([QFA_INT8_SCALE_LEVEL], dtype=torch.float32, device=device)
+            if self._direct_out:
+                # FlashInfer requires both outputs, even with return_softmax_lse=False.
+                self._empty_lse = torch.empty(0, dtype=torch.float32, device=device)
         return self._p_scale
 
     # ------------------------------------------------------------------
@@ -429,6 +436,12 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         with attention_transfer_window():
             options = self._step_qfa_options(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
             paged_metadata = self._step_paged_metadata(attn_metadata, options)
+            if self._direct_out:
+                # The step options are shared across layers. Keep this layer's buffer local.
+                dest = output[:num_tokens]
+                if dest.dtype != torch.bfloat16 or not dest.is_contiguous():
+                    raise ValueError("enable_qfa_int8_direct_out requires a contiguous BF16 output.")
+                options = dict(options, out=(dest, self._empty_lse))
             attn_out, _ = flashinfer.quant_flash_attn(
                 q_int8,
                 k_nz,
@@ -444,7 +457,8 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
                 win_right=-1,
                 **options,
             )
-            output[:num_tokens] = attn_out.view(num_tokens, self.num_heads, self.head_size)
+            if not self._direct_out:
+                output[:num_tokens] = attn_out.view(num_tokens, self.num_heads, self.head_size)
             return output
 
     def _qfa_block_table(self, attn_metadata, batch_size: int) -> torch.Tensor:

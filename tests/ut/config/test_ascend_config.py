@@ -2515,7 +2515,41 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         self.assertFalse(config.enable_mlapo)
         self.assertFalse(config.msmonitor_use_daemon)
         self.assertFalse(config.enable_transpose_kv_cache_by_block)
+        self.assertFalse(config.enable_qfa_int8_direct_out)
         self.assertEqual(config.weight_nz_mode, 2)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_qfa_direct_out_requires_int8_attention(self, mock_fix):
+        vc = VllmConfig(device_config=DeviceConfig(device="cpu"))
+        vc.additional_config = {"enable_qfa_int8_direct_out": True}
+        with self.assertRaisesRegex(ValueError, "enable_qfa_int8_direct_out requires --kv-cache-dtype int8"):
+            init_ascend_config(vc)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_qfa_direct_out_respects_draft_kv_cache(self, mock_fix):
+        vc = VllmConfig(device_config=DeviceConfig(device="cpu"))
+        vc.additional_config = {"enable_qfa_int8_direct_out": True}
+        vc.cache_config.cache_dtype = "int8"
+        vc.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
+
+        with patch(
+            "vllm_ascend.ascend_config.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A3),
+        ):
+            target = init_ascend_config(vc)
+            draft_vc = copy(vc)
+            draft_vc.cache_config = copy(vc.cache_config)
+            for dtype, expected in (("bfloat16", False), ("auto", False), ("int8", True)):
+                with self.subTest(dtype=dtype), draft_config_context():
+                    draft_vc.cache_config.cache_dtype = dtype
+                    draft = init_ascend_config(draft_vc)
+                    self.assertEqual(draft.enable_qfa_int8_direct_out, expected)
+
+        self.assertIs(get_ascend_config(), target)
+        self.assertTrue(target.enable_qfa_int8_direct_out)
+        self.assertTrue(vc.additional_config["enable_qfa_int8_direct_out"])
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
