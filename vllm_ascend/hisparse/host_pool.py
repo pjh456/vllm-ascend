@@ -37,6 +37,19 @@ _ACL_HOST_REGISTER_MAPPED = 0
 _ACL_HAC_AIV = 3
 _LEGACY_MEMFABRIC_POOL = Lock()
 
+# Linux mmap flags for the hugetlb-backed HiSparse Host pool owner.
+# MAP_HUGETLB is 0x40000 on asm-generic (arm64/x86); the kernel silently
+# drops unknown flag bits, so a wrong value degrades to plain anon pages.
+_MAP_PRIVATE = 0x02
+_MAP_ANONYMOUS = 0x20
+_MAP_HUGETLB = 0x40000
+_PROT_READ = 0x1
+_PROT_WRITE = 0x2
+
+# One-shot info log per process: pool allocation runs once per worker, so the
+# flag only gates the single "hugetlb chosen" log line.
+_hugetlb_owner_logged = False
+
 
 # shortcut: TransferEngine has process-lifetime MRs; retain shared owners until worker exit.
 _shared_owners: list[torch.Tensor] = []
@@ -442,6 +455,105 @@ def allocate_urma_host(size: int) -> MappedHostTensor:
         return mapping
 
 
+def _parse_meminfo_hugepages(text: str) -> tuple[int, int] | None:
+    """Parse (hugepage_size_bytes, free_bytes) from /proc/meminfo text, or None."""
+    free_pages = page_size_kb = None
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) < 2:
+            continue
+        if fields[0] == "HugePages_Free:":
+            free_pages = int(fields[1])
+        elif fields[0] == "Hugepagesize:":
+            # The kernel reports this in kB; convert to bytes.
+            page_size_kb = int(fields[1])
+    if not free_pages or not page_size_kb:
+        return None
+    return page_size_kb * 1024, free_pages * page_size_kb * 1024
+
+
+def _probe_hugepage_reservation() -> tuple[int, int] | None:
+    """Return (hugepage_size_bytes, free_bytes) from /proc/meminfo, or None."""
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as meminfo:
+            return _parse_meminfo_hugepages(meminfo.read())
+    except OSError:
+        return None
+
+
+def _hugetlb_libc() -> ctypes.CDLL:
+    return ctypes.CDLL(None, use_errno=True)
+
+
+def _hugetlb_pool_mode() -> str:
+    """Resolve VLLM_ASCEND_HISPARSE_HUGETLB to "force", "off", or "auto"."""
+    value = str(envs.VLLM_ASCEND_HISPARSE_HUGETLB).strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return "force"
+    if value in ("0", "false", "no", "off", "disable", "disabled"):
+        return "off"
+    return "auto"
+
+
+def _allocate_hugetlb_owner(nbytes: int) -> torch.Tensor:
+    """Map nbytes of reserved hugetlb pages as a locked owner buffer.
+
+    Deterministic 2M pages keep the registered HiSparse pool contiguous in
+    physical memory and avoid 4K page splitting under aclrtHostRegister.
+    Raises MemoryError when the reservation cannot cover nbytes.
+    """
+    probe = _probe_hugepage_reservation()
+    if probe is None:
+        raise MemoryError("no hugetlb reservation reported by /proc/meminfo")
+    page_size, free_bytes = probe
+    aligned = triton.cdiv(nbytes, page_size) * page_size
+    if free_bytes < aligned:
+        raise MemoryError(f"hugetlb reservation has {free_bytes} free bytes, need {aligned}")
+    libc = _hugetlb_libc()
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+    addr = libc.mmap(None, aligned, _PROT_READ | _PROT_WRITE, _MAP_PRIVATE | _MAP_ANONYMOUS | _MAP_HUGETLB, -1, 0)
+    if addr is None or addr == ctypes.c_void_p(-1).value:
+        raise OSError(f"hugetlb mmap failed: errno={ctypes.get_errno()}")
+    libc.mlock.restype = ctypes.c_int
+    libc.mlock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    if libc.mlock(ctypes.c_void_p(addr), aligned):
+        # Container memlock rlimits (e.g. Docker's 64K default) reject this
+        # even though hugetlb pages are unswappable; keep the mapping.
+        logger.info(
+            "HiSparse hugetlb owner mlock failed (errno=%d); continuing unlocked.",
+            ctypes.get_errno(),
+        )
+    owner = torch.frombuffer((ctypes.c_char * aligned).from_address(addr), dtype=torch.uint8)
+    global _hugetlb_owner_logged
+    if not _hugetlb_owner_logged:
+        _hugetlb_owner_logged = True
+        logger.info(
+            "HiSparse Host pool owner backed by hugetlb pages: %d bytes mapped (%d free at probe).",
+            aligned,
+            free_bytes,
+        )
+    return owner
+
+
+def _select_hugetlb_owner(nbytes: int) -> torch.Tensor | None:
+    """Return a hugetlb owner buffer, or None when the pinned path must run.
+
+    "auto" silently falls back so machines without a hugepage reservation keep
+    working; "force" propagates the failure.
+    """
+    mode = _hugetlb_pool_mode()
+    if mode == "off":
+        return None
+    try:
+        return _allocate_hugetlb_owner(nbytes)
+    except (MemoryError, OSError) as exc:
+        if mode == "force":
+            raise
+        logger.info("HiSparse hugetlb Host pool unavailable (%s); using pinned 4K pages.", exc)
+        return None
+
+
 def allocate_mapped_host(shape: tuple[int, ...], dtype: torch.dtype, *, memfabric: bool = False) -> torch.Tensor:
     """Allocate page-locked, aligned storage for both DMA and AIV access."""
     count = math.prod(shape)
@@ -484,10 +596,17 @@ def allocate_mapped_host(shape: tuple[int, ...], dtype: torch.dtype, *, memfabri
             mapping = MappedHostTensor(raw, memfabric_device_ptr=device_ptr)
             mapping._memfabric_cleanup = cleanup.pop_all()
     else:
-        # Align a view of PTA's pinned allocation without creating a second pool.
-        owner = torch.empty(allocated_bytes + mmap.PAGESIZE - 1, dtype=torch.uint8, pin_memory=True)
-        offset = (-owner.data_ptr()) % mmap.PAGESIZE
-        raw = owner[offset : offset + allocated_bytes]
+        # hugetlb gives deterministic 2M pages for the registered host pool;
+        # the probe keeps machines without a hugepage reservation on the
+        # existing pinned 4K path.
+        owner = _select_hugetlb_owner(allocated_bytes)
+        if owner is None:
+            # Align a view of PTA's pinned allocation without creating a second pool.
+            owner = torch.empty(allocated_bytes + mmap.PAGESIZE - 1, dtype=torch.uint8, pin_memory=True)
+            offset = (-owner.data_ptr()) % mmap.PAGESIZE
+            raw = owner[offset : offset + allocated_bytes]
+        else:
+            raw = owner
         mapping = MappedHostTensor(raw)
     tensor = raw[:nbytes].view(dtype).view(shape)
     # Both aliases retain the pinned allocation. Runtime owns the registration
