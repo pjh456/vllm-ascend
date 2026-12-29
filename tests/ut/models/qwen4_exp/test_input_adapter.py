@@ -640,7 +640,9 @@ def test_lightning_metadata_declares_sequence_bounds(monkeypatch, max_query_len,
         full_graph=False,
     )
     assert seen["kwargs"]["max_seqlen_q"] == expected_q
-    assert seen["kwargs"]["max_seqlen_k"] == 7 * 128
+    # Live max seq len 34 -> ceil(34/4)=9 compressed rows -> whole QLI page of
+    # states=128, well under the 7*128 block-table capacity.
+    assert seen["kwargs"]["max_seqlen_k"] == 128
 
 
 def test_lightning_metadata_does_not_alias_between_cache_formats(monkeypatch):
