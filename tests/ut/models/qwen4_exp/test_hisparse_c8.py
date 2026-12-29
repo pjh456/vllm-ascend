@@ -434,6 +434,29 @@ def test_run_qsa_hisparse_c8_writes_opaque_rows_and_masks_decode(
 
 
 def test_init_and_run_qsa_hisparse_512_aligns_arch22_resolver_and_mixed_batch_fused(monkeypatch):
+    from vllm_ascend.device.hardware import AscendDeviceType
+
+    monkeypatch.setattr(hisparse, "get_ascend_device_type", lambda: AscendDeviceType.A2)
+    # Default device_buffer_size (None) with MTP=3 aligns 2051 -> 2560 (hot=12800).
+    cfg_default = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=SimpleNamespace(device_buffer_size=None)),
+        model_config=SimpleNamespace(enforce_eager=False),
+        speculative_config=SimpleNamespace(num_speculative_tokens=3, max_num_new_slots_for_drafting=0),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+    )
+    assert hisparse._qsa_hisparse_resolver_width(2051, cfg_default) == 2560
+    # Unaligned or undersized explicit device_buffer_size keeps raw width 2051.
+    cfg_small = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=SimpleNamespace(device_buffer_size=10255)),
+        speculative_config=SimpleNamespace(num_speculative_tokens=3, max_num_new_slots_for_drafting=0),
+    )
+    assert hisparse._qsa_hisparse_resolver_width(2051, cfg_small) == 2051
+    cfg_aligned = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=SimpleNamespace(device_buffer_size=10240)),
+        speculative_config=SimpleNamespace(num_speculative_tokens=3, max_num_new_slots_for_drafting=0),
+    )
+    assert hisparse._qsa_hisparse_resolver_width(2051, cfg_aligned) == 2560
+
     # Mixed batch (1 decode + 1 prefill) with a 512-wide resolver buffer slices
     # physical back to 7 and still passes allow_fused_gather=True for INT8_C8.
     fmt = QSAKVCacheFormat.INT8_C8

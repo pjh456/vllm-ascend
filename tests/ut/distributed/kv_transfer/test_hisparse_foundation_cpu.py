@@ -613,9 +613,12 @@ def test_resolver_scratch_follows_group_geometry_and_is_not_shared_across_groups
     assert second.cache_ops.workspace is not first.cache_ops.workspace
     first_workspace, second_workspace = first.cache_ops.workspace, second.cache_ops.workspace
     assert first_workspace.first_refs.shape == (max_rows * plan_topk,)
-    assert second_workspace.first_refs.shape == (max_rows * (topk + hisparse_ops.HOST_PLAN_BITMAP_WORDS),)
-    assert second_workspace.plan_topk == topk
-    assert not second_workspace.aligned_buffers
+    assert second_workspace.first_refs.shape == (max_rows * (plan_topk + hisparse_ops.HOST_PLAN_BITMAP_WORDS),)
+    # The overlap runtime no longer blocks aligned buffers; it only widens the
+    # plan with bitmap words and bypasses them at dispatch when an overlap
+    # plan is present.
+    assert second_workspace.plan_topk == plan_topk
+    assert bool(second_workspace.aligned_buffers) is (plan_topk != topk)
     assert first_workspace.errors.shape == (max_rows, 8)
     assert first_workspace.max_union_rows == union_rows
     assert not torch.is_inference(first_workspace.first_refs)

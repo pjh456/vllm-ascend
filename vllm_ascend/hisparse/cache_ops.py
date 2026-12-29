@@ -92,14 +92,15 @@ class ResolverWorkspace:
         self.native = _load_resolver()
         self.native.hisparse_resolver_validate_scratch(hot_size, max_union_rows)
         # An explicitly aligned Hot capacity can reuse the native cooperative
-        # path without changing the logical TopK consumed by attention. Compact
-        # swap plans keep their padded row pitch all the way into the gather.
+        # path without changing the logical TopK consumed by attention, even
+        # when the C8 overlap runtime is attached (overlap plans still bypass
+        # this at dispatch). Compact swap plans keep their padded row pitch
+        # all the way into the gather.
         aligned_topk = triton.cdiv(self.max_topk, _RESOLVER_ALIGNMENT) * _RESOLVER_ALIGNMENT
         self.plan_topk = self.max_topk
         self.aligned_buffers: dict[str, torch.Tensor] = {}
         if (
             not is_950()
-            and not overlap
             and max_rows <= _RESOLVER_ALIGNMENT
             and self.max_topk >= _RESOLVER_ALIGNMENT
             and self.max_topk != aligned_topk
