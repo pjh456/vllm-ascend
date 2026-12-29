@@ -222,8 +222,11 @@ def lightning_v2_sequence_bounds(
         max_query_len = rows
     max_seqlen_q = min(max_query_len, rows) if rows > 0 else 0
     table_states = int(metadata.block_table.shape[1]) * states
-    if full_graph:
+    if full_graph or torch.npu.is_current_stream_capturing():
         # Static per captured bucket; replay can reach the full table capacity.
+        # During capture the forward-context runtime mode is not yet FULL on
+        # every path, so the live D2H below would synchronize the captured
+        # stream; fall back to the capacity bound while capturing.
         return max_seqlen_q, table_states
     # Prefer a host-side bound cached by the metadata builder; otherwise read the
     # live device lengths (one small D2H per eager/piecewise step).
