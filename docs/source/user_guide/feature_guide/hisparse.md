@@ -453,6 +453,11 @@ export MC_TENT_CONF='{"transports":{"memfabric":{"enable":true}},"policy":[{"nam
 | `kv_cache_dtype` / `indexer_kv_dtype` | Select Main and Indexer KV formats independently from model-weight quantization. |
 | `use_layerwise` (`MooncakeConnectorV2`) | Set in `kv_connector_extra_config` on both Prefill and Decode. With `false` (default), Decode pulls KV from Prefill. With `true`, Prefill pushes each layer's KV to Decode as it becomes ready. |
 
+`VLLM_ASCEND_HISPARSE_HUGETLB=auto` (default) backs the pinned Host pool owner
+with pre-reserved hugetlb pages when `/proc/meminfo` shows enough free hugepages
+for the pool, and silently keeps the 4K pinned path otherwise; set `1` to require
+hugetlb or `0` to disable.
+
 ### AscendStore settings
 
 | Parameter | Description |
