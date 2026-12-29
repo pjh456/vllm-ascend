@@ -257,6 +257,43 @@ def test_bf16_pages_are_remapped_only_with_hisparse(selector, monkeypatch, hispa
     assert kwargs["block_table"].data_ptr() == expected_table.data_ptr()
 
 
+@pytest.mark.parametrize(
+    ("seq_lens", "states", "ratio", "table_width", "expected_k"),
+    [
+        # Live max 34 -> ceil(34/4)=9 compressed rows -> one 32-row QLI page.
+        ([33, 34, 0], 32, 4, 8, 32),
+        # Live max 1000 -> ceil(1000/4)=250 -> 8 pages = 256 rows, within capacity.
+        ([1000, 0], 32, 4, 8, 256),
+        # Live max 100000 exceeds the 4*32 table capacity, so the cap wins.
+        ([100000, 0], 32, 4, 4, 128),
+        # No live length falls back to the whole table capacity.
+        ([0, 0], 32, 4, 8, 256),
+    ],
+)
+def test_lightning_sequence_bounds_track_live_length(selector, seq_lens, states, ratio, table_width, expected_k):
+    module, _, _, _ = selector
+    md = SimpleNamespace(
+        block_table=torch.zeros((len(seq_lens), table_width), dtype=torch.int32),
+        seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
+        max_query_len=1,
+    )
+    _, max_seqlen_k = module.lightning_v2_sequence_bounds(md, rows=len(seq_lens), states=states, compress_ratio=ratio)
+    assert max_seqlen_k == expected_k
+
+
+def test_lightning_sequence_bounds_full_graph_keeps_table_capacity(selector):
+    # A FULL graph freezes the bound at capture while replay grows every request
+    # toward max_model_len, so it must keep the whole block-table capacity.
+    module, _, _, _ = selector
+    md = SimpleNamespace(
+        block_table=torch.zeros((2, 8), dtype=torch.int32),
+        seq_lens=torch.tensor([33, 34], dtype=torch.int32),
+        max_query_len=1,
+    )
+    _, max_seqlen_k = module.lightning_v2_sequence_bounds(md, rows=2, states=32, compress_ratio=4, full_graph=True)
+    assert max_seqlen_k == 8 * 32
+
+
 def test_oversized_indexer_pages_split_without_copying(selector):
     module, _, _, _ = selector
     cache = torch.empty(2, 1088, 1, 128, dtype=torch.bfloat16)
