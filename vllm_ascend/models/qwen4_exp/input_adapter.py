@@ -526,7 +526,9 @@ class Qwen4ExpPreparedInputAdapter:
                 if isinstance(kv_cache, torch.Tensor) and kv_cache.ndim >= 2
                 else int(getattr(metadata, "storage_block_size", GBSA_PAGE_SIZE // GBSA_COMPRESS_RATIO))
             )
-            max_seqlen_q, max_seqlen_k = lightning_v2_sequence_bounds(metadata, rows, states)
+            max_seqlen_q, max_seqlen_k = lightning_v2_sequence_bounds(
+                metadata, rows, states, GBSA_COMPRESS_RATIO, full_graph
+            )
             bounds_kwargs = {"max_seqlen_q": max_seqlen_q, "max_seqlen_k": max_seqlen_k}
         signature = (
             field,

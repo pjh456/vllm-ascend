@@ -182,23 +182,58 @@ def _remap_bf16_indexer_pages(
     return dense, remapped
 
 
+def _ceil_div(value: int, divisor: int) -> int:
+    return -(-value // divisor)
+
+
+def _lightning_static_graph() -> bool:
+    """True when a FULL graph freezes the QLI metadata, so the bound must also
+    cover the sequence growth that replay applies to every captured bucket."""
+    if not is_forward_context_available():
+        return False
+    context = get_forward_context()
+    return context is not None and getattr(context, "cudagraph_runtime_mode", None) == CUDAGraphMode.FULL
+
+
 def lightning_v2_sequence_bounds(
     metadata: QSAIndexerMetadataProtocol,
     rows: int,
     states: int,
+    compress_ratio: int = 1,
+    full_graph: bool = False,
 ) -> tuple[int, int]:
     """Return (max_seqlen_q, max_seqlen_k) for request-batched LightningIndexerV2.
 
     CANN 9.3.0.P036 sizes the operator workspace from these declared bounds;
     leaving them unset (-1) requests an unbounded workspace that OOMs even at
-    small batches. Bound K by the paged cache capacity and Q by the live
-    per-request query length.
+    small batches. Bound Q by the live per-request query length.
+
+    For K the deliberate floor is the whole paged block-table width
+    (max_model_len capacity). Under a FULL graph the bound is frozen at capture
+    while replay grows every request toward max_model_len, so only the capacity
+    bound is safe there and is kept unchanged. Under eager/piecewise the bound
+    and the operator consume the same step's seq_lens, so the tightest safe
+    value is the live maximum sequence length converted to compressed rows and
+    rounded up to a whole QLI page (the operator reads whole pages). That is
+    still capped by the block-table capacity.
     """
     max_query_len = int(getattr(metadata, "max_query_len", 0) or 0)
     if max_query_len <= 0:
         max_query_len = rows
     max_seqlen_q = min(max_query_len, rows) if rows > 0 else 0
-    max_seqlen_k = int(metadata.block_table.shape[1] * states)
+    table_states = int(metadata.block_table.shape[1]) * states
+    if full_graph:
+        # Static per captured bucket; replay can reach the full table capacity.
+        return max_seqlen_q, table_states
+    # Prefer a host-side bound cached by the metadata builder; otherwise read the
+    # live device lengths (one small D2H per eager/piecewise step).
+    lengths_bound = getattr(metadata, "qsa_kv_length_bound", None)
+    if lengths_bound is None:
+        seq_lens = getattr(metadata, "seq_lens", None)
+        lengths_bound = int(seq_lens.max().item()) if isinstance(seq_lens, torch.Tensor) and seq_lens.numel() else 0
+    compressed = _ceil_div(int(lengths_bound), max(compress_ratio, 1))
+    aligned = _ceil_div(compressed, max(states, 1)) * max(states, 1)
+    max_seqlen_k = aligned if 0 < aligned <= table_states else table_states
     return max_seqlen_q, max_seqlen_k
 
 
@@ -406,7 +441,7 @@ def _prepare_request_batched_lightning_v2(
         else:
             assert isinstance(compressed_key_cache, torch.Tensor)
             max_seqlen_q, max_seqlen_k = lightning_v2_sequence_bounds(
-                attn_metadata, rows, compressed_key_cache.shape[1]
+                attn_metadata, rows, compressed_key_cache.shape[1], compress_ratio, _lightning_static_graph()
             )
             quant_args = ()
             quant_kwargs = {"max_seqlen_q": max_seqlen_q}
