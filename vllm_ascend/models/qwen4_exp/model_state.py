@@ -114,6 +114,13 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             and getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1) == 1
             and getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1) == 1
         )
+        # Indexer buffer sharing is independent of the fixed-cu_q fastpath:
+        # MTP spec decode also runs FULL graphs and must reuse the raw and
+        # compressed token_to_req/logical_positions buffers across QSA layers.
+        self._use_qsa_indexer_buffer_sharing = (
+            getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1) == 1
+            and getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1) == 1
+        )
         if self.uses_ngram_embedding and vllm_config.parallel_config.prefill_context_parallel_size > 1:
             # DualChunkSwap can put two segments of each request on one rank.
             capacity = 2 * self.max_num_reqs
@@ -198,6 +205,21 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         max_query_len = getattr(batch, "max_query_len", None)
         return max_query_len is None or int(max_query_len) == 1
 
+    def _should_share_qsa_indexer_buffers(self, batch: AscendInputBatch) -> bool:
+        # Sharing covers any FULL-graph decode batch, including MTP spec decode
+        # where max_query_len > 1; qsa.py keys the shared buffers on the exact
+        # batch contract, so multi-token layouts get their own entries. Skip
+        # prefill rows: their index tensors change every step and would
+        # re-key the persistent buffers constantly.
+        if not self._use_qsa_indexer_buffer_sharing:
+            return False
+        if getattr(batch, "has_prefill", False):
+            return False
+        is_prefilling_np = getattr(batch, "is_prefilling_np", None)
+        if is_prefilling_np is not None and bool(is_prefilling_np[: int(batch.num_reqs)].any()):
+            return False
+        return int(batch.num_tokens_after_padding) > 0
+
     def prepare_attn(
         self,
         input_batch: AscendInputBatch,
@@ -215,8 +237,9 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         full_graph = (cudagraph_mode == CUDAGraphMode.FULL) or bool(for_capture)
         use_triton_indexer = self.vllm_config.parallel_config.prefill_context_parallel_size == 1
         # The wide builder gate covers every request shape; buffer sharing
-        # stays on the no-spec FULL-graph decode fastpath.
-        share_indexer_buffers = self._use_qsa_decode_fastpath and full_graph
+        # stays on FULL-graph decode batches (spec decode included) so the
+        # persistent raw/compressed indexer buffers survive graph replay.
+        share_indexer_buffers = full_graph and self._should_share_qsa_indexer_buffers(input_batch)
         with qsa_metadata_build_scope(
             full_graph=full_graph,
             use_triton_indexer=use_triton_indexer,
