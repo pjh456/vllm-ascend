@@ -1327,7 +1327,7 @@ class NPUTensor(torch.Tensor):
     ("is_950", "writes", "expected", "batched_launches"),
     [
         (False, 64, "batched", 1),
-        (False, 65, "batched", 2),
+        (False, 65, "batched", 1),
         (False, 4096, "batched", 1),
         (True, 65, "direct", 0),
         (True, 4096, "sorted", 0),
