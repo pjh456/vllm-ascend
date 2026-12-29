@@ -6,6 +6,8 @@ import math
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.qwen4_exp.c8_formats import (
     INT8_C8_QUANT_MAX,
     INT8_C8_SCALE_MIN,
@@ -15,6 +17,7 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
 QLI_V2_HEAD_TILES = (4, 8, 16, 32, 64)
 QLI_V2_MAX_QUERY_HEADS = 64
+QLI_V2_A2A3_MIN_QUERY_HEADS = 32
 _MAX_HEAD_BLOCK = 16
 
 
@@ -75,7 +78,15 @@ def _quantize_and_pad_qli_query(
 
 
 def qli_padded_query_heads(heads: int) -> int:
-    """Return the smallest QLI v2 head tile (4/8/16/32/64) covering ``heads``."""
+    """Return the smallest QLI v2 head tile covering ``heads``.
+
+    The A2/A3 CANN metadata operator accepts only 64 or 32 query heads (24/32
+    for the fast template, 32 when candidate is on), so keep the legacy 32-head
+    minimum padding there. A5 accepts any count in [1, 64] and keeps the 4/8
+    tiles.
+    """
+    if get_ascend_device_type() != AscendDeviceType.A5:
+        heads = max(heads, QLI_V2_A2A3_MIN_QUERY_HEADS)
     for tile in QLI_V2_HEAD_TILES:
         if heads <= tile:
             return tile

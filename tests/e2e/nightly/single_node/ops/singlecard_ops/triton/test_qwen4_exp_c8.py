@@ -27,7 +27,10 @@ from vllm_ascend.models.qwen4_exp.gbsa import qsa_int8_c8_attention  # noqa: E40
 from vllm_ascend.models.qwen4_exp.lightning_indexer import qsa_select_paged_tokens_lightning_v2  # noqa: E402
 from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_metadata_inputs import prepare_qli_metadata_inputs  # noqa: E402
-from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import prepare_qli_query  # noqa: E402
+from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import (  # noqa: E402
+    prepare_qli_query,
+    qli_padded_query_heads,
+)
 from vllm_ascend.ops.triton.qwen4_exp.qsa import (  # noqa: E402
     qsa_compress_groups_with_ratio,
     qsa_store_key_position_rows,
@@ -81,7 +84,7 @@ def test_qwen4_exp_c8_end_to_end(layout: str) -> None:
 
     qli_q = torch.randn(rows, 4, 128, dtype=torch.bfloat16, device="npu")
     qli_codes, _, _ = prepare_qli_query(qli_q)
-    assert qli_codes.shape == (rows, 4, 128)
+    assert qli_codes.shape == (rows, qli_padded_query_heads(4), 128)
 
     table = torch.tensor([[3, 1], [2, 0]], dtype=torch.int32, device="npu")
     reqs = torch.arange(rows, dtype=torch.int32, device="npu")
@@ -190,6 +193,7 @@ def test_c8_query_rounding_at_half_steps(heads: int, dim: int, dtype: torch.dtyp
     actual, scale = quantize_qsa_query(query_npu)
     if dim == 128:
         actual, _, _ = prepare_qli_query(query_npu)
+        actual = actual[:, :heads]
     expected = (query.float() / scale.cpu().unsqueeze(-1)).round().to(torch.int8)
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 

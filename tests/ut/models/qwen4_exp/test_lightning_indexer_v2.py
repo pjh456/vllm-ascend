@@ -219,8 +219,8 @@ def test_empty_query_preserves_output_without_launch(selector):
 
 
 @pytest.mark.parametrize("hisparse_enabled", [False, True])
-@pytest.mark.parametrize("device, rows, contiguous", [("A3", 160, False), ("A5", 1088, True)])
-def test_bf16_pages_are_remapped_only_with_hisparse(selector, monkeypatch, hisparse_enabled, device, rows, contiguous):
+@pytest.mark.parametrize("rows, contiguous", [(160, False), (1088, True)])
+def test_bf16_pages_are_remapped_only_with_hisparse(selector, monkeypatch, hisparse_enabled, rows, contiguous):
     module, bindings, _, _ = selector
     inputs = _inputs()
     table = inputs["attn_metadata"].block_table
@@ -228,7 +228,6 @@ def test_bf16_pages_are_remapped_only_with_hisparse(selector, monkeypatch, hispa
     cache.device.type = "npu"
     cache.is_contiguous.return_value = contiguous
     remapped = inputs["compressed_key_cache"], table + 1
-    monkeypatch.setattr(module, "get_ascend_device_type", lambda: module.AscendDeviceType[device])
     monkeypatch.setattr(module, "_remap_bf16_indexer_pages", lambda *_: remapped)
 
     inputs["compressed_key_cache"] = cache

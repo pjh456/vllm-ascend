@@ -23,7 +23,11 @@ from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import qli_padded_query_
 
 from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, resolve_qsa_kv_layout
-from .lightning_indexer import can_pair_mxfp4_indexer_pages, request_batched_decode_width
+from .lightning_indexer import (
+    can_pair_mxfp4_indexer_pages,
+    lightning_v2_sequence_bounds,
+    request_batched_decode_width,
+)
 from .qsa_quantization import INDEXER_HEAD_DIM, INDEXER_METADATA_FIELDS, indexer_quant_mode
 
 _QLI_READ64_MANAGER_TOKENS = 1792
@@ -510,6 +514,18 @@ class Qwen4ExpPreparedInputAdapter:
         if int(layer.indexer.compress_ratio) != GBSA_COMPRESS_RATIO:
             raise ValueError("QSA prepared metadata requires compression ratio 4")
         graph_rows = int(metadata.num_actual_tokens) if full_graph else rows
+        block_table = getattr(metadata, "block_table", None)
+        bounds_kwargs: dict[str, Any] = {}
+        if isinstance(block_table, torch.Tensor) and block_table.ndim == 2 and block_table.shape[1] > 0:
+            compressed_cache = getattr(layer.indexer, "compressed_key_cache", None)
+            kv_cache = getattr(compressed_cache, "kv_cache", None)
+            states = (
+                int(kv_cache.shape[1])
+                if isinstance(kv_cache, torch.Tensor) and kv_cache.ndim >= 2
+                else int(getattr(metadata, "storage_block_size", GBSA_PAGE_SIZE // GBSA_COMPRESS_RATIO))
+            )
+            max_seqlen_q, max_seqlen_k = lightning_v2_sequence_bounds(metadata, rows, states)
+            bounds_kwargs = {"max_seqlen_q": max_seqlen_q, "max_seqlen_k": max_seqlen_k}
         signature = (
             field,
             int(layer.indexer.index_n_heads),
@@ -517,6 +533,8 @@ class Qwen4ExpPreparedInputAdapter:
             block_topk,
             requests,
             graph_rows,
+            bounds_kwargs.get("max_seqlen_q"),
+            bounds_kwargs.get("max_seqlen_k"),
             _tensor_storage_signature(lengths),
             _tensor_storage_signature(query_start_loc),
         )
@@ -556,6 +574,7 @@ class Qwen4ExpPreparedInputAdapter:
             head_dim,
             block_topk,
             batch_size=requests,
+            **bounds_kwargs,
             **common,
         )
         prepared = self._persistent_metadata(
