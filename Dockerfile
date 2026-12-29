@@ -23,9 +23,9 @@ ARG TARGETPLATFORM
 RUN ARCH=${TARGETPLATFORM:-$(uname -m)}; \
     case "$ARCH" in \
         "linux/arm64"|"aarch64") \
-            OPS_TRANSFORMER_URL="https://ascend-ci.obs.cn-north-4.myhuaweicloud.com/package/master/20261214/aarch64/cann-910b-ops-transformer_9.3.0_linux-aarch64.run" ;; \
+            OPS_TRANSFORMER_URL="https://ascend-ci.obs.cn-north-4.myhuaweicloud.com/package/master/20261228/aarch64/cann-910b-ops-transformer_9.3.0_linux-aarch64.run" ;; \
         "linux/amd64"|"x86_64") \
-            OPS_TRANSFORMER_URL="https://ascend-ci.obs.cn-north-4.myhuaweicloud.com/package/master/20261214/x86_64/cann-910b-ops-transformer_9.3.0_linux-x86_64.run" ;; \
+            OPS_TRANSFORMER_URL="https://ascend-ci.obs.cn-north-4.myhuaweicloud.com/package/master/20261228/x86_64/cann-910b-ops-transformer_9.3.0_linux-x86_64.run" ;; \
         *) echo "Skipping unsupported architecture: $ARCH" && exit 0 ;; \
     esac && \
     wget --quiet "$OPS_TRANSFORMER_URL" -O /tmp/cann-910b-ops-transformer.run && \
@@ -82,6 +82,11 @@ ENV SOC_VERSION=$SOC_VERSION \
     TASK_QUEUE_ENABLE=1 \
     OMP_NUM_THREADS=1
 COPY . /vllm-workspace/vllm-ascend/
+# The custom-ops installer inside the vllm-ascend pip install dlopens
+# libascend_hal.so from the host driver stack, which the CANN base image lacks.
+# Stage the host driver into the build context before building:
+#   mkdir -p driver && cp -a /usr/local/Ascend/driver/lib64 driver/
+COPY driver/lib64 /usr/local/Ascend/driver/lib64
 ARG ASCEND_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi \
     https://repo.huaweicloud.com/ascend/repos/pypi/nightly"
 ARG COMPILE_CUSTOM_KERNELS=1
@@ -89,6 +94,7 @@ RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
     export VLLM_BATCH_INVARIANT=1 && \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     source /usr/local/Ascend/nnal/atb/set_env.sh && \
+    export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64/driver && \
     python3 -m pip install -e /vllm-workspace/vllm-ascend/ --extra-index-url ${PYTORCH_INDEX_URL} && \
     python3 -m pip cache purge
 

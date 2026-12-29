@@ -1115,9 +1115,11 @@ ge::graphStatus QLIV2InfoParser::GetGSize()
                         "The value of (the head num of q divided by the head num of k) must <= 64"),
                     return ge::GRAPH_FAILED);
     } else {
-        // 910b/910_93: 支持 gSize=64/32 (32 参照 v1 quant_lightning_indexer, mBaseSize=4*gSize 推导)
-        OP_CHECK_IF((gSize_ != G_SIZE_LIMIT) && (gSize_ != G_SIZE_LIMIT_32_950),
-                    OP_LOGE(opName_, "N1 is %u, N2 is %u, N1 divided by N2 must equal 64 or 32.", n1Size_, n2Size_),
+        // 910b/910_93: 接受 QLI_V2_HEAD_TILES 的 2 的幂 (4/8/16/32/64)，
+        // mBaseSize=4*gSize 对任意 g 成立 (32 参照 v1 quant_lightning_indexer 推导)
+        OP_CHECK_IF((gSize_ < 1) || (gSize_ > G_SIZE_LIMIT) || ((gSize_ & (gSize_ - 1)) != 0),
+                    OP_LOGE(opName_, "N1 is %u, N2 is %u, N1 divided by N2 must be a power of 2 in [1, 64].", n1Size_,
+                            n2Size_),
                     return ge::GRAPH_FAILED);
     }
 
