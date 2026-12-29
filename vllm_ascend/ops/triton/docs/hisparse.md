@@ -13,8 +13,7 @@
   plans. `HiSparseNPUOps` validates them and launches the kernels below on the
   current stream. Completion dependencies remain owned by the runtime/connector.
 - **Supported modes**: 950PR&950DT Products with the qualified CANN 9.2 stack.
-  A2/A3 use batched written-slot invalidation for all write counts. A3 also supports
-  batched recycled-block invalidation. Refill, layout and written-slot
+  A2/A3 use batched written-slot invalidation for every step. A3 also supports  batched recycled-block invalidation. Refill, layout and written-slot
   invalidation have eager and ACLGraph test cases. Recycled-block invalidation
   runs outside capture and uses an initialization-time sentinel warmup.
 
@@ -151,7 +150,8 @@ temporary memory needed for sorting.
 | `states` | Input | Request-to-state mapping | INT32 | `[requests]` |
 | `requests`, `written` | Input | Request ID and updated Host row ID per token | INT32; INT32 or INT64 | `[tokens]` |
 | Tables addressed by `tables` | Input/Output | Invalidate entries matching an updated row in its state | INT32 | Contiguous `[states, hot_capacity]` |
-| `REQUESTS`, `STATE_ROWS`, `REGION`, `BLOCK` | Attribute | Request count, state count, Hot capacity and scan tile | Integer | Scalar |
+| `STATE_ROWS`, `REGION`, `BLOCK` | Attribute | State count, Hot capacity and scan tile; `tl.constexpr`, fixed for the lifetime of a server | Integer | Scalar |
+| `REQUESTS` | Attribute | Request-table size. A runtime argument of the batched kernel that does not specialize it; `tl.constexpr` for `invalidate_kernel` | Integer | Scalar |
 | `ROWS` (batched only) | Attribute | Runtime write count; does not specialize the kernel | Integer | Scalar |
 
 ### `pack_written_slot_keys` and `invalidate_written_slots_sorted`

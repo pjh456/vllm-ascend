@@ -33,9 +33,6 @@ _SORT_MIN_DIRECT_TILES = 64 * 1024
 _SORT_BUFFER_LIMIT_BYTES = 768 * 1024
 _RESOLVER_ALIGNMENT = 512
 _ALIGNED_RESOLVER_OUTPUTS = ("hot_indices", "attention_indices")
-_BATCH_INVALIDATE_MAX_WRITES = 64
-_BATCH_INVALIDATE_ARCH22_SPLIT_MAX = 256
-_ARCH22_SORTED_SEARCH_STEPS = 16
 _BATCH_INVALIDATE_TILE = 2048
 
 
@@ -528,27 +525,12 @@ class HiSparseNPUOps:
             return
         if region_stride == 0 or num_state_rows == 0 or groups == 0:
             return
+        # A launched Triton program costs several microseconds on A2/A3 (7-10 us
+        # measured), so the sorted search and the direct kernel, which launch one
+        # program per (group, request slot, tile) or per written token, are far
+        # slower than this kernel, whose program count is fixed (0.1 ms plus about
+        # 1.5 us per written token). Use it for every step; 950 keeps the others.
         if not is_950():
-            split = _BATCH_INVALIDATE_MAX_WRITES < num_tokens <= _BATCH_INVALIDATE_ARCH22_SPLIT_MAX
-            if num_tokens <= _BATCH_INVALIDATE_MAX_WRITES or split:
-                grid = (triton.cdiv(region_stride, _BATCH_INVALIDATE_TILE), groups)
-                # Each chunk uses the caller's stream. A repeated write can
-                # only clear the same tag, and the next consumer sees all chunks.
-                for start in range(0, num_tokens, _BATCH_INVALIDATE_MAX_WRITES):
-                    stop = min(start + _BATCH_INVALIDATE_MAX_WRITES, num_tokens)
-                    invalidate_written_slots_batched[grid](
-                        group_table,
-                        request_state_indices,
-                        req_id_per_token[start:stop],
-                        written_slots[start:stop],
-                        stop - start,
-                        REQUESTS=request_state_indices.numel(),
-                        STATE_ROWS=num_state_rows,
-                        REGION=region_stride,
-                        BLOCK=_BATCH_INVALIDATE_TILE,
-                        multibuffer=False,
-                    )
-                return
             invalidate_written_slots_batched[(triton.cdiv(region_stride, _BATCH_INVALIDATE_TILE), groups)](
                 group_table,
                 request_state_indices,
@@ -567,19 +549,12 @@ class HiSparseNPUOps:
         table_tiles = groups * hot_tiles
         search_steps = num_tokens.bit_length()
         # Direct invalidation scans the Hot tiles for each write. Sorting
-        # instead searches once per state and Hot tile. On arch22, avoid the
-        # massive 3D invalidate_kernel grid (which takes hundreds of ms above
-        # 64 tokens) and pin STEPS to avoid runtime JIT recompiles per chunk
-        # length since UNROLL_SEARCH is disabled.
+        # instead searches once per state and Hot tile. Keep a margin for
+        # sorting and cap the three int64 buffers before launching it.
         direct_tiles = num_tokens * table_tiles
         search_probes = num_state_rows * table_tiles * search_steps
         sort_buffer_bytes = 3 * num_tokens * torch.int64.itemsize
-        use_sorted = sort_buffer_bytes <= _SORT_BUFFER_LIMIT_BYTES and (
-            not is_950() or direct_tiles >= 2 * search_probes + _SORT_MIN_DIRECT_TILES
-        )
-        if use_sorted:
-            if not is_950() and search_steps < _ARCH22_SORTED_SEARCH_STEPS:
-                search_steps = _ARCH22_SORTED_SEARCH_STEPS
+        if direct_tiles >= 2 * search_probes + _SORT_MIN_DIRECT_TILES and sort_buffer_bytes <= _SORT_BUFFER_LIMIT_BYTES:
             keys = torch.empty((num_tokens,), dtype=torch.int64, device=device)
             sorted_keys = torch.empty_like(keys)
             order = torch.empty_like(keys)
