@@ -94,6 +94,12 @@ env_variables: dict[str, Callable[[], Any]] = {
     # MemFabric-backed writer per KV-head replica group. Default: 1.
     # Valid values: 0 or 1. This configuration is not sensitive.
     "VLLM_ASCEND_HISPARSE_DEDUP_KV_HEAD_HOST": lambda: os.getenv("VLLM_ASCEND_HISPARSE_DEDUP_KV_HEAD_HOST", "1"),
+    # Back the HiSparse pinned Host pool owner with pre-reserved hugetlb pages
+    # so aclrtHostRegister sees deterministic 2M pages. "auto": use hugetlb
+    # only when /proc/meminfo shows enough free hugepages for the pool, else
+    # keep the torch pin_memory path; "1": require hugetlb and fail otherwise;
+    # "0": disable. Default: auto. Valid values: auto, 1, 0. Not sensitive.
+    "VLLM_ASCEND_HISPARSE_HUGETLB": lambda: os.getenv("VLLM_ASCEND_HISPARSE_HUGETLB", "auto"),
 }
 
 # end-env-vars-definition
