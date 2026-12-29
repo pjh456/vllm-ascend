@@ -614,6 +614,35 @@ def test_prepare_gbsa_skips_empty_local_rank(monkeypatch):
     assert main.qsa_c8_gbsa_metadata is None
 
 
+@pytest.mark.parametrize(("max_query_len", "rows", "expected_q"), [(2, 6, 2), (8, 6, 6), (0, 6, 6)])
+def test_lightning_metadata_declares_sequence_bounds(monkeypatch, max_query_len, rows, expected_q):
+    adapter_cls, _ = _load_adapter(monkeypatch)
+    seen: dict[str, Any] = {}
+
+    def lightning_metadata(*args, **kwargs):
+        seen["kwargs"] = kwargs
+        return torch.zeros(2, dtype=torch.int32)
+
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "lightning_indexer_metadata", lightning_metadata, raising=False)
+    layer = AscendQwen4ExpQSAAttention()
+    layer.indexer.compressed_key_cache.kv_cache = torch.empty(5, 128, 1, 128, dtype=torch.bfloat16, device="meta")
+    adapter = adapter_cls([layer])
+    metadata = SimpleNamespace(
+        num_actual_tokens=rows,
+        token_to_req=torch.tensor([0, 0, 1, 1, 2, 2]),
+        seq_lens=torch.tensor([33, 34, 0], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 2, 4, 6], dtype=torch.int32),
+        block_table=torch.zeros((3, 7), dtype=torch.int32),
+        max_query_len=max_query_len,
+    )
+    adapter.prepare_attention_metadata(
+        {layer.layer_name: SimpleNamespace(qsa_request_plan=object()), "raw": object(), "compressed": metadata},
+        full_graph=False,
+    )
+    assert seen["kwargs"]["max_seqlen_q"] == expected_q
+    assert seen["kwargs"]["max_seqlen_k"] == 7 * 128
+
+
 def test_lightning_metadata_does_not_alias_between_cache_formats(monkeypatch):
     from vllm_ascend.models.qwen4_exp.c8_formats import QSAIndexerFormat
 
@@ -748,3 +777,26 @@ def test_prepare_attention_metadata_distinguishes_single_tensor_kv_shapes(monkey
     adapter.prepare_attention_metadata(metadata, full_graph=True)
 
     assert li_calls == ["model.layers.0.self_attn", "model.layers.1.self_attn"]
+
+
+@pytest.mark.parametrize(
+    ("device_type", "heads", "expected"),
+    [
+        ("A2", 4, 32),
+        ("A2", 24, 32),
+        ("A2", 32, 32),
+        ("A2", 40, 64),
+        ("A3", 4, 32),
+        ("A3", 64, 64),
+        ("A5", 4, 4),
+        ("A5", 8, 8),
+        ("A5", 16, 16),
+        ("A5", 40, 64),
+    ],
+)
+def test_qli_padded_query_heads_respects_a2a3_head_contract(monkeypatch, device_type, heads, expected):
+    import vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query as qli_prepare
+    from vllm_ascend.device.hardware import AscendDeviceType
+
+    monkeypatch.setattr(qli_prepare, "get_ascend_device_type", lambda: AscendDeviceType[device_type])
+    assert qli_prepare.qli_padded_query_heads(heads) == expected

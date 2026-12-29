@@ -2247,12 +2247,24 @@ class AscendQSARawKeyCache(_QSAIndexerCacheBinding, QSARawKeyCache):
 
 
 def _align_compressed_key_kv_cache_config(layer: Any, config: Any, vllm_config: VllmConfig) -> Any:
-    """Keep draft MTP compressed-key block_size aligned with hybrid block-size updates."""
+    """Keep compressed-key block sizes and HiSparse page strides aligned."""
+    spec = config.spec
+    if spec.dtype == torch.bfloat16:
+        # HiSparse shared-slab pages can be padded to an arbitrary 16-byte
+        # aligned stride. LightningIndexerV2 requires page rows in multiples of
+        # 16 and compacts non-contiguous K pages without copying only when the
+        # padded stride advances by whole 16-row blocks. Keep the page stride
+        # aligned to the QLI page granularity so the device-side page remap can
+        # expose a contiguous view over the slab.
+        row_bytes = spec.num_kv_heads * spec.head_size * get_dtype_size(spec.dtype)
+        stride_alignment = math.lcm(spec.get_block_stride_alignment(), 16 * row_bytes)
+        if stride_alignment != spec.get_block_stride_alignment():
+            spec = replace(spec, block_stride_alignment=stride_alignment)
     block_size = getattr(getattr(vllm_config, "cache_config", None), "block_size", None)
-    if block_size and config.spec.block_size != block_size:
+    if block_size and spec.block_size != block_size:
         layer._aligned_block_size = block_size
-        return replace(config, spec=replace(config.spec, block_size=block_size))
-    return config
+        spec = replace(spec, block_size=block_size)
+    return replace(config, spec=spec)
 
 
 class AscendQSACompressedKeyCache(_QSAIndexerCacheBinding, qsa_indexer.QSACompressedKeyCache):
