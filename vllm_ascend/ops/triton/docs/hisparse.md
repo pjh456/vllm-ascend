@@ -147,6 +147,7 @@ checks INT64 slot IDs before narrowing to INT32, skips unmatched tiles, and
 invalidates matching entries via `tl.atomic_min` with `-1` so concurrent
 writes to the same request state never clobber each other through a
 contiguous masked-store RMW.
+
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
 | `tables` | Input | Pointers to each group's Hot tag table | INT64 | `[groups]` |

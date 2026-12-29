@@ -782,23 +782,18 @@ def test_prepare_attention_metadata_distinguishes_single_tensor_kv_shapes(monkey
 
 
 @pytest.mark.parametrize(
-    ("device_type", "heads", "expected"),
+    ("heads", "expected"),
     [
-        ("A2", 4, 32),
-        ("A2", 24, 32),
-        ("A2", 32, 32),
-        ("A2", 40, 64),
-        ("A3", 4, 32),
-        ("A3", 64, 64),
-        ("A5", 4, 4),
-        ("A5", 8, 8),
-        ("A5", 16, 16),
-        ("A5", 40, 64),
+        (4, 4),
+        (8, 8),
+        (16, 16),
+        (24, 32),
+        (32, 32),
+        (40, 64),
+        (64, 64),
     ],
 )
-def test_qli_padded_query_heads_respects_a2a3_head_contract(monkeypatch, device_type, heads, expected):
+def test_qli_padded_query_heads_picks_smallest_tile(heads, expected):
     import vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query as qli_prepare
-    from vllm_ascend.device.hardware import AscendDeviceType
 
-    monkeypatch.setattr(qli_prepare, "get_ascend_device_type", lambda: AscendDeviceType[device_type])
     assert qli_prepare.qli_padded_query_heads(heads) == expected

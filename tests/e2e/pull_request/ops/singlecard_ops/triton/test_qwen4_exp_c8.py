@@ -193,7 +193,6 @@ def test_c8_query_rounding_at_half_steps(heads: int, dim: int, dtype: torch.dtyp
     actual, scale = quantize_qsa_query(query_npu)
     if dim == 128:
         actual, _, _ = prepare_qli_query(query_npu)
-        actual = actual[:, :heads]
     expected = (query.float() / scale.cpu().unsqueeze(-1)).round().to(torch.int8)
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 

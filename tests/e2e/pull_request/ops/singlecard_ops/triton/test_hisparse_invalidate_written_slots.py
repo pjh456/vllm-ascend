@@ -11,7 +11,6 @@ import torch_npu  # noqa: F401
 
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
-from vllm_ascend.ops.triton.hisparse import invalidate_kernel
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
 pytestmark = pytest.mark.skipif(
