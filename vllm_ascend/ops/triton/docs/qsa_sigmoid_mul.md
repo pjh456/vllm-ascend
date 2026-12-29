@@ -50,3 +50,7 @@ The reference evaluates `src.float() * sigmoid(gate.float())` for active visible
 pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_qsa_sigmoid_mul.py
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/ops/triton/qwen4_exp/test_gate.py
 ```
+
+## qsa_sigmoid_mul_quant
+
+`qsa_sigmoid_mul_quant(output, gate, num_actual_tokens)` fuses the QSA output gate with per-token symmetric INT8 dynamic quantization in one Triton launch for W8A8 `o_proj`, returning `(quant, scale)`. It requires matching 2D FP16/BF16 inputs with unit last-dimension stride and `width <= 2048`; for `rows > 128` it falls back internally to `qsa_sigmoid_mul_` plus `torch_npu.npu_dynamic_quant` without introducing Dynamo shape guards. The custom op `qwen4_exp_ascend_qsa_sigmoid_mul_quant` is used by `AscendQwen4ExpQSAAttention.forward` when `_fuse_o_proj_quant` is enabled.
