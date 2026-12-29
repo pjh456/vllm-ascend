@@ -336,6 +336,73 @@ def test_no_spec_full_decode_fastpath_gating(overrides, expected):
 
 
 @pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        # MTP spec decode: multiple query tokens per request must still share.
+        ({"num_tokens_after_padding": 4, "num_reqs_after_padding": 4, "max_query_len": 2}, True),
+        # Capture dummies and replay batches both qualify.
+        ({"is_dummy": True}, True),
+        ({"has_prefill": True}, False),
+        ({"is_prefilling_np": torch.tensor([False, True])}, False),
+        ({"num_tokens_after_padding": 0}, False),
+    ],
+)
+def test_qsa_indexer_buffer_sharing_gating_tolerates_spec_decode(overrides, expected):
+    state = AscendQwen4ExpModelState.__new__(AscendQwen4ExpModelState)
+    state._use_qsa_indexer_buffer_sharing = True
+    batch = SimpleNamespace(
+        is_dummy=False,
+        has_prefill=False,
+        is_prefilling_np=torch.zeros(2, dtype=torch.bool),
+        num_reqs=2,
+        num_tokens_after_padding=2,
+        num_reqs_after_padding=2,
+        max_query_len=1,
+    )
+    vars(batch).update(overrides)
+    assert state._should_share_qsa_indexer_buffers(batch) is expected
+    state._use_qsa_indexer_buffer_sharing = False
+    assert state._should_share_qsa_indexer_buffers(batch) is False
+
+
+def test_qsa_indexer_shares_spec_decode_contract_rows(monkeypatch):
+    # The same MTP-shaped batch must reuse one buffer pair across the raw and
+    # compressed builders even though max_query_len > 1.
+    seen: list[torch.Tensor] = []
+
+    def build_torch(common, token_to_req_buffer, logical_positions_buffer, *buffers, **kwargs):
+        del common, kwargs
+        seen.append(token_to_req_buffer)
+        return (token_to_req_buffer, logical_positions_buffer, *buffers)
+
+    monkeypatch.setattr(qsa.qsa_indexer, "_build_qsa_metadata_torch", build_torch)
+    common = SimpleNamespace(
+        num_reqs=2,
+        num_actual_tokens=4,
+        max_query_len=2,
+        query_start_loc=torch.tensor([0, 2, 4], dtype=torch.int32),
+        seq_lens=torch.tensor([5, 6], dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 2, 4], dtype=torch.int32),
+        is_prefilling=torch.zeros(2, dtype=torch.bool),
+    )
+
+    def make_buffers():
+        return (
+            torch.empty(4, dtype=torch.int32),
+            torch.empty(4, dtype=torch.int64),
+            torch.empty(4, dtype=torch.int32),
+            torch.empty(4, dtype=torch.int64),
+        )
+
+    raw_buffers = make_buffers()
+    compressed_buffers = make_buffers()
+    with qsa.qsa_metadata_build_scope(full_graph=True, share_indexer_buffers=True):
+        qsa.qsa_indexer.build_qsa_metadata(common, *raw_buffers, storage_block_size=0, compress_ratio=1)
+        qsa.qsa_indexer.build_qsa_metadata(common, *compressed_buffers, storage_block_size=512, compress_ratio=4)
+    assert seen[0].data_ptr() == seen[1].data_ptr() == raw_buffers[0].data_ptr()
+
+
+@pytest.mark.parametrize(
     ("overrides", "error"),
     [
         ({"compact": torch.empty(4, dtype=torch.int32)}, "2-D int32"),
