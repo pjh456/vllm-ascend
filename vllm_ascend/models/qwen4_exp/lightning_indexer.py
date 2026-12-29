@@ -17,8 +17,6 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import logger
 from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 
-from vllm_ascend.device.device_config import get_ascend_device_type
-from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.qwen4_exp.capabilities import use_qsa_hotpath
 from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import prepare_qsa_lightning_v2_inputs
@@ -182,6 +180,26 @@ def _remap_bf16_indexer_pages(
     remapped = local_pages.masked_fill_(~valid[..., None], -1).flatten(1)
     remapped_tables[layout] = remapped
     return dense, remapped
+
+
+def lightning_v2_sequence_bounds(
+    metadata: QSAIndexerMetadataProtocol,
+    rows: int,
+    states: int,
+) -> tuple[int, int]:
+    """Return (max_seqlen_q, max_seqlen_k) for request-batched LightningIndexerV2.
+
+    CANN 9.3.0.P036 sizes the operator workspace from these declared bounds;
+    leaving them unset (-1) requests an unbounded workspace that OOMs even at
+    small batches. Bound K by the paged cache capacity and Q by the live
+    per-request query length.
+    """
+    max_query_len = int(getattr(metadata, "max_query_len", 0) or 0)
+    if max_query_len <= 0:
+        max_query_len = rows
+    max_seqlen_q = min(max_query_len, rows) if rows > 0 else 0
+    max_seqlen_k = int(metadata.block_table.shape[1] * states)
+    return max_seqlen_q, max_seqlen_k
 
 
 def request_batched_decode_width(metadata: QSAIndexerMetadataProtocol, rows: int) -> int:
@@ -387,9 +405,12 @@ def _prepare_request_batched_lightning_v2(
             meta_kwargs = {"quant_mode": quant_mode}
         else:
             assert isinstance(compressed_key_cache, torch.Tensor)
+            max_seqlen_q, max_seqlen_k = lightning_v2_sequence_bounds(
+                attn_metadata, rows, compressed_key_cache.shape[1]
+            )
             quant_args = ()
-            quant_kwargs = {}
-            meta_kwargs = {}
+            quant_kwargs = {"max_seqlen_q": max_seqlen_q}
+            meta_kwargs = {"max_seqlen_q": max_seqlen_q, "max_seqlen_k": max_seqlen_k}
     field = INDEXER_METADATA_FIELDS[quant_mode]
     common: dict[str, Any] = dict(
         cu_seqlens_q=cu_query,
@@ -637,12 +658,16 @@ def qsa_select_paged_tokens_lightning_v2(
         and k_in.device.type == "npu"
         and block_table.dtype == torch.int32
         and block_table.numel() > 0
-        and (
-            k_in.shape[1] > _MAX_INDEXER_PAGE_ROWS
-            or (get_ascend_device_type() == AscendDeviceType.A3 and not k_in.is_contiguous())
-        )
+        and (k_in.shape[1] > _MAX_INDEXER_PAGE_ROWS or not k_in.is_contiguous())
     ):
+        original_k = k_in
         k_in, block_table = _remap_bf16_indexer_pages(k_in, block_table[:requests], hisparse_page_tables)
+        if k_in is original_k and not k_in.is_contiguous():
+            logger.warning_once(
+                "QSA BF16 LightningIndexerV2 keeps a non-contiguous HiSparse cache view: shape=%s stride=%s",
+                tuple(k_in.shape),
+                tuple(k_in.stride()),
+            )
     groups = None
     # #28830 dynamic all-gather shard for bf16 prefill scoring.
     if quant_mode == 0 and rows >= _TP_SHARD_MIN_ROWS:
