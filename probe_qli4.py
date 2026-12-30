@@ -2,6 +2,7 @@
 
 import torch
 import torch_npu  # noqa: F401
+import cann_ops_transformer  # noqa: F401  registers cann_ops_transformer ops
 
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_metadata_inputs import (
     prepare_qli_metadata_inputs,
