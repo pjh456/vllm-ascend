@@ -87,6 +87,9 @@ def _inputs():
             token_to_req=torch.tensor([0, 0, 1, 1, 2, 2]),
             logical_positions=torch.tensor([31, 32, 32, 33, -1, -1]),
             seq_lens=torch.tensor([33, 34, 0], dtype=torch.int32),
+            # Host-side batch max filled by the real metadata builder; the
+            # eager QLI bound reads this instead of a device seq_lens sync.
+            max_seq_len=34,
             query_start_loc=torch.tensor([0, 2, 4, 6], dtype=torch.int32),
             num_actual_tokens=6,
         ),
@@ -284,10 +287,28 @@ def test_lightning_sequence_bounds_track_live_length(selector, seq_lens, states,
     md = SimpleNamespace(
         block_table=torch.zeros((len(seq_lens), table_width), dtype=torch.int32),
         seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
+        # Host-side batch max filled by the metadata builder; the eager
+        # bound reads this instead of a device seq_lens sync.
+        max_seq_len=max(seq_lens),
         max_query_len=1,
     )
     _, max_seqlen_k = module.lightning_v2_sequence_bounds(md, rows=len(seq_lens), states=states, compress_ratio=ratio)
     assert max_seqlen_k == expected_k
+
+
+def test_lightning_sequence_bounds_prefers_builder_cached_length(selector):
+    # qsa_kv_length_bound wins over max_seq_len when a builder caches it.
+    module, _, _, _ = selector
+    md = SimpleNamespace(
+        block_table=torch.zeros((2, 8), dtype=torch.int32),
+        seq_lens=torch.tensor([100000, 0], dtype=torch.int32),
+        max_seq_len=100000,
+        qsa_kv_length_bound=34,
+        max_query_len=1,
+    )
+    _, max_seqlen_k = module.lightning_v2_sequence_bounds(md, rows=2, states=32, compress_ratio=4)
+    # Live max 34 -> ceil(34/4)=9 compressed rows -> one 32-row QLI page.
+    assert max_seqlen_k == 32
 
 
 def test_lightning_sequence_bounds_full_graph_keeps_table_capacity(selector):

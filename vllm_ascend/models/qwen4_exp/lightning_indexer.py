@@ -228,12 +228,14 @@ def lightning_v2_sequence_bounds(
         # every path, so the live D2H below would synchronize the captured
         # stream; fall back to the capacity bound while capturing.
         return max_seqlen_q, table_states
-    # Prefer a host-side bound cached by the metadata builder; otherwise read the
-    # live device lengths (one small D2H per eager/piecewise step).
+    # Prefer a host-side bound cached by the metadata builder; otherwise use
+    # the host-side batch max that every QSAIndexerMetadata builder fills in
+    # (max_seq_len = int(seq_lens_cpu.max())). The previous device
+    # seq_lens max + item D2H fallback cost one sync per QSA layer per
+    # eager/piecewise step and left the source-regression no-sync test red.
     lengths_bound = getattr(metadata, "qsa_kv_length_bound", None)
     if lengths_bound is None:
-        seq_lens = getattr(metadata, "seq_lens", None)
-        lengths_bound = int(seq_lens.max().item()) if isinstance(seq_lens, torch.Tensor) and seq_lens.numel() else 0
+        lengths_bound = int(getattr(metadata, "max_seq_len", 0) or 0)
     compressed = _ceil_div(int(lengths_bound), max(compress_ratio, 1))
     aligned = _ceil_div(compressed, max(states, 1)) * max(states, 1)
     max_seqlen_k = aligned if 0 < aligned <= table_states else table_states
