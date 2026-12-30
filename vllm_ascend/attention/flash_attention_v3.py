@@ -456,6 +456,19 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
         # Paged HND/BNBD storage: [num_blocks, num_kv_heads, block_size, head_dim].
         return _uses_hnd_kv_cache(self.vllm_config)
 
+    def _split_kv_cache(self, kv_cache: torch.Tensor | tuple[torch.Tensor, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+        # FA3 consumes a (K, V) pair. The Qwen4 DRAFT cache role binds one
+        # packed page [num_blocks, num_kv_heads, block_size, head_size +
+        # head_size_v] (K then V in the last dim); GQA drafts have equal K/V
+        # head sizes, so the split point is the model head size.
+        if isinstance(kv_cache, tuple):
+            return kv_cache[0], kv_cache[1]
+        packed_width = 2 * self.head_size
+        assert kv_cache.shape[-1] == packed_width, (
+            f"FA3 draft cache page width {kv_cache.shape[-1]} != 2 * head_size {packed_width}"
+        )
+        return kv_cache[..., : self.head_size], kv_cache[..., self.head_size :]
+
     def do_kv_cache_update(
         self,
         layer: AttentionLayer,
@@ -467,11 +480,12 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
         # Also used by speculative proposers that insert context K/V separately.
         if self.kv_sharing_target_layer_name is not None:
             return
+        k_cache, v_cache = self._split_kv_cache(kv_cache)
         DeviceOperator.reshape_and_cache(
             key=key,
             value=value,
-            key_cache=kv_cache[0],
-            value_cache=kv_cache[1],
+            key_cache=k_cache,
+            value_cache=v_cache,
             slot_mapping=slot_mapping,
             # The cache-write operator calls paged BNBD/HND storage "bnsd".
             use_bnsd=self.use_hnd_kv_cache,
