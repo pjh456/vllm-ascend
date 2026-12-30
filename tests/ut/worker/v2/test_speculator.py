@@ -975,14 +975,29 @@ def test_capture_single_step_only_captures_prefill():
         "quantized",
         "kv_transfer",
         "hisparse",
+        "hisparse_c8_store",
     ],
 )
 def test_enable_qsa_draft_metadata_update(monkeypatch, fallback):
     from vllm.v1.worker.utils import AttentionGroup
 
     from vllm_ascend.models.qwen4_exp import qsa
+    from vllm_ascend.models.qwen4_exp.hisparse import AscendQSAHiSparseBackend, AscendQSAHiSparseMetadataBuilder
     from vllm_ascend.models.qwen4_exp.mtp import AscendQwen4ExpMTP
 
+    use_hisparse = fallback in ("hisparse", "hisparse_c8_store")
+    enabled_case = fallback not in (
+        "single_step",
+        "pcp",
+        "dcp",
+        "adaptive",
+        "dynamic",
+        "offload",
+        "other_builder",
+        "empty_group",
+        "no_hook",
+        "missing_adapter",
+    )
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
     speculator.model = object() if fallback == "no_hook" else object.__new__(AscendQwen4ExpMTP)
     speculator.model_state = SimpleNamespace(
@@ -994,8 +1009,8 @@ def test_enable_qsa_draft_metadata_update(monkeypatch, fallback):
         method="mtp", uses_dynamic_speculative_decoding=lambda: fallback == "dynamic"
     )
     speculator.vllm_config = SimpleNamespace(
-        kv_transfer_config=object() if fallback == "kv_transfer" else None,
-        attention_config=SimpleNamespace(hisparse_config=object() if fallback == "hisparse" else None),
+        kv_transfer_config=object() if fallback in ("kv_transfer", "hisparse_c8_store") else None,
+        attention_config=SimpleNamespace(hisparse_config=object() if use_hisparse else None),
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=2 if fallback == "pcp" else 1,
             decode_context_parallel_size=2 if fallback == "dcp" else 1,
@@ -1010,9 +1025,16 @@ def test_enable_qsa_draft_metadata_update(monkeypatch, fallback):
     builder.request_capacity = 4
     builder.device = torch.device("cpu")
     builder.kv_cache_spec = SimpleNamespace(dtype=torch.bfloat16)
-    main_builder = object.__new__(qsa.AscendQSAMetadataBuilder)
-    main_builder.kv_cache_spec = SimpleNamespace(dtype=torch.int8 if fallback == "quantized" else torch.bfloat16)
-    main_group = AttentionGroup(qsa.AscendQSABackend, ["main"], None, 0)
+    if use_hisparse:
+        main_builder = object.__new__(AscendQSAHiSparseMetadataBuilder)
+        main_backend = AscendQSAHiSparseBackend
+    else:
+        main_builder = object.__new__(qsa.AscendQSAMetadataBuilder)
+        main_backend = qsa.AscendQSABackend
+    main_builder.kv_cache_spec = SimpleNamespace(
+        dtype=torch.int8 if fallback in ("quantized", "hisparse_c8_store") else torch.bfloat16
+    )
+    main_group = AttentionGroup(main_backend, ["main"], None, 0)
     main_group.metadata_builders = [main_builder]
     indexer_group = AttentionGroup(qsa.QSAIndexerBackend, ["indexer"], None, 1)
     indexer_group.metadata_builders = [builder]
@@ -1026,12 +1048,13 @@ def test_enable_qsa_draft_metadata_update(monkeypatch, fallback):
 
     speculator._configure_decode_metadata_update()
 
-    assert speculator._use_model_draft_metadata_update is (fallback is None)
-    assert speculator.supports_decode_metadata_update is (fallback is None)
-    assert builder.supports_draft_decode_metadata_update is (fallback is None)
-    assert main_builder.supports_draft_decode_metadata_update is (fallback is None)
+    assert speculator._use_model_draft_metadata_update is enabled_case
+    assert speculator.supports_decode_metadata_update is enabled_case
+    assert builder.supports_draft_decode_metadata_update is enabled_case
+    assert main_builder.supports_draft_decode_metadata_update is enabled_case
     assert qsa.AscendQSAStateMetadataBuilder.supports_draft_decode_metadata_update is False
-    if fallback is None:
+    assert AscendQSAHiSparseMetadataBuilder.supports_draft_decode_metadata_update is False
+    if enabled_case:
         rows = builder._draft_row_indices
         assert rows is not None
         torch.testing.assert_close(rows, torch.arange(4, dtype=torch.int32))
