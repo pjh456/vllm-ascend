@@ -482,10 +482,11 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
             return
         k_cache, v_cache = self._split_kv_cache(kv_cache)
         use_bnsd = self.use_hnd_kv_cache
-        if not use_bnsd:
+        if not use_bnsd and not isinstance(kv_cache, tuple):
             # The non-bnsd torch_npu scatter interprets dim2 as num_heads
             # ([B, L, H, D]); the packed HND draft page is [B, H, L, D].
-            # Swap the middle dims so the head lands in dim2.
+            # Swap the middle dims so the head lands in dim2. Tuple pages
+            # are already [B, L, H, D] and must not be touched.
             k_cache = k_cache.permute(0, 2, 1, 3)
             v_cache = v_cache.permute(0, 2, 1, 3)
         DeviceOperator.reshape_and_cache(
