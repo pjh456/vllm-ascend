@@ -631,6 +631,9 @@ def test_lightning_metadata_declares_sequence_bounds(monkeypatch, max_query_len,
         num_actual_tokens=rows,
         token_to_req=torch.tensor([0, 0, 1, 1, 2, 2]),
         seq_lens=torch.tensor([33, 34, 0], dtype=torch.int32),
+        # Host-side batch max filled by the real metadata builder; the eager
+        # QLI bound reads this instead of a device seq_lens sync.
+        max_seq_len=34,
         query_start_loc=torch.tensor([0, 2, 4, 6], dtype=torch.int32),
         block_table=torch.zeros((3, 7), dtype=torch.int32),
         max_query_len=max_query_len,

@@ -130,9 +130,12 @@ env_variables: dict[str, Callable[[], Any]] = {
     # always keep the fused path. Default: 1 (A2 uses the fused Triton path).
     # Valid values: 0 or 1. This configuration is not sensitive.
     "VLLM_ASCEND_QSA_C8_HISPARSE_FUSED_A2": lambda: os.getenv("VLLM_ASCEND_QSA_C8_HISPARSE_FUSED_A2", "1"),
-    # Share one gathered QSA C8 decode buffer across matching request layouts.
-    # Default: 0 (disabled). Valid values: 0 or 1. This configuration is not sensitive.
-    "VLLM_ASCEND_QSA_C8_HISPARSE_SHARED_DECODE": lambda: os.getenv("VLLM_ASCEND_QSA_C8_HISPARSE_SHARED_DECODE", "0"),
+    # Share one gathered QSA C8 decode buffer across matching request layouts
+    # (fused INT8 C8 shared-union decode gather). Enabled by default; the
+    # consumer in vllm_ascend/models/qwen4_exp/hisparse_c8.py reads the env
+    # directly and treats any value other than "0" as enabled.
+    # Default: 1 (enabled). Valid values: 0 or 1. This configuration is not sensitive.
+    "VLLM_ASCEND_QSA_C8_HISPARSE_SHARED_DECODE": lambda: os.getenv("VLLM_ASCEND_QSA_C8_HISPARSE_SHARED_DECODE", "1"),
     # Deduplicate replicated GQA KV-head Host DRAM across TP ranks with one
     # MemFabric-backed writer per KV-head replica group. Default: 1.
     # Valid values: 0 or 1. This configuration is not sensitive.
