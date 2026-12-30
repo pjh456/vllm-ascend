@@ -448,22 +448,36 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
         model_state: "ModelState",
         enabled: bool,
     ) -> bool:
+        from .hisparse import AscendQSAHiSparseMetadataBuilder
         from .qsa import AscendQSAMetadataBuilder, AscendQSAStateMetadataBuilder
 
         groups = [group for cache_groups in attn_groups for group in cache_groups]
         builders = [group.get_metadata_builder() for group in groups if group.metadata_builders]
-        main_builders = [builder for builder in builders if type(builder) is AscendQSAMetadataBuilder]
+        # A HiSparse target keeps the dense MTP draft on the plain HiSparse
+        # backend (BLNHC rows), whose builder shares the fixed-bound decode
+        # metadata of the dense main builder.
+        main_builders = [
+            builder
+            for builder in builders
+            if type(builder) in (AscendQSAMetadataBuilder, AscendQSAHiSparseMetadataBuilder)
+        ]
         indexer_builders = [builder for builder in builders if type(builder) is AscendQSAStateMetadataBuilder]
         adapter = getattr(model_state, "qsa_prepared_input_adapter", None)
+        # The refresh only touches draft-runner-local buffers: the indexer
+        # recomputes rows/slots with torch ops, the main group keeps its fixed
+        # decode bounds (no-op update), and the input adapter prepares the
+        # operator schedules for every KV format. Connectors, HiSparse targets
+        # and quantized main caches therefore do not change this path.
         use_in_place_update = (
             enabled
             and adapter is not None
-            and model_state.vllm_config.kv_transfer_config is None
-            and model_state.vllm_config.attention_config.hisparse_config is None
             and bool(main_builders)
             and bool(indexer_builders)
             and len(main_builders) + len(indexer_builders) == len(groups)
-            and all(builder.kv_cache_spec.dtype == torch.bfloat16 for builder in builders)
+            and all(
+                builder.kv_cache_spec.dtype in (torch.bfloat16, torch.int8, torch.uint8, torch.float8_e4m3fn)
+                for builder in builders
+            )
         )
         for builder in main_builders:
             builder.supports_draft_decode_metadata_update = use_in_place_update
