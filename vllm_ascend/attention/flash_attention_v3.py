@@ -481,6 +481,13 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
         if self.kv_sharing_target_layer_name is not None:
             return
         k_cache, v_cache = self._split_kv_cache(kv_cache)
+        use_bnsd = self.use_hnd_kv_cache
+        if not use_bnsd:
+            # The non-bnsd torch_npu scatter interprets dim2 as num_heads
+            # ([B, L, H, D]); the packed HND draft page is [B, H, L, D].
+            # Swap the middle dims so the head lands in dim2.
+            k_cache = k_cache.permute(0, 2, 1, 3)
+            v_cache = v_cache.permute(0, 2, 1, 3)
         DeviceOperator.reshape_and_cache(
             key=key,
             value=value,
@@ -488,7 +495,7 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
             value_cache=v_cache,
             slot_mapping=slot_mapping,
             # The cache-write operator calls paged BNBD/HND storage "bnsd".
-            use_bnsd=self.use_hnd_kv_cache,
+            use_bnsd=use_bnsd,
         )
         notify_kv_cache_written(layer.layer_name)
 
