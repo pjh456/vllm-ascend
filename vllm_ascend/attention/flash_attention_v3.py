@@ -456,7 +456,9 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
         # Paged HND/BNBD storage: [num_blocks, num_kv_heads, block_size, head_dim].
         return _uses_hnd_kv_cache(self.vllm_config)
 
-    def _split_kv_cache(self, kv_cache: torch.Tensor | tuple[torch.Tensor, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+    def _split_kv_cache(
+        self, kv_cache: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         # FA3 consumes a (K, V) pair. The Qwen4 DRAFT cache role binds one
         # packed page [num_blocks, num_kv_heads, block_size, head_size +
         # head_size_v] (K then V in the last dim); GQA drafts have equal K/V
@@ -545,8 +547,10 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
         # [num_blocks, block_size, num_kv_heads, head_dim]. For HND caches,
         # transpose exposes that view over physical BNBD storage without a
         # copy; the strides and connector-visible storage remain unchanged.
-        k_cache, v_cache = kv_cache[0], kv_cache[1]
-        if self.use_hnd_kv_cache:
+        # The packed DRAFT page is HND [B, H, L, 2D] in every layout, so it
+        # needs the split and the same middle-dim swap as the write path.
+        k_cache, v_cache = self._split_kv_cache(kv_cache)
+        if self.use_hnd_kv_cache or not isinstance(kv_cache, tuple):
             k_cache = k_cache.transpose(1, 2)
             v_cache = v_cache.transpose(1, 2)
         with attention_transfer_window():
