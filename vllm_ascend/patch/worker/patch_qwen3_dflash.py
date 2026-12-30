@@ -83,13 +83,6 @@ def precompute_and_store_context_kv(
             continue
         attn = self._attn_layers[i]
         kv_cache = attn.kv_cache
-        import sys
-
-        print(
-            f"[DFLASH2-DBG] layer={attn.layer_name} impl={type(attn.impl).__name__} kv_cache={kv_cache.shape if isinstance(kv_cache, tuple) else kv_cache.shape} k={all_k_final[i].shape} slot={slot_mapping.shape} window={getattr(attn.impl, 'sliding_window', None)}",
-            file=sys.stderr,
-            flush=True,
-        )
         attn.impl.do_kv_cache_update(
             attn,
             all_k_final[i],

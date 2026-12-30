@@ -132,5 +132,54 @@ def test_bind_kv_cache_to_layers_unpacks_hy4_attention() -> None:
     assert layer.kv_cache is cache
 
 
+def test_bind_kv_cache_splits_packed_draft_cache_into_bbnd_planes(monkeypatch) -> None:
+    class _DraftAttention:
+        pass
+
+    monkeypatch.setattr(patch_bind_kv_cache, "Attention", _DraftAttention)
+    layer = _DraftAttention()
+    layer.is_draft_layer = True
+    layer.impl = SimpleNamespace(head_size=8)
+    num_blocks, block_size, num_kv_heads, head_size = 2, 4, 1, 8
+    content = 2 * head_size
+    page_bytes = block_size * num_kv_heads * content * 2
+    layer_offset_bytes = 256
+    raw = torch.zeros(layer_offset_bytes + num_blocks * page_bytes, dtype=torch.int8)
+    # BLNHC unified view: shape [B, H, N, C] with C packing K+V per token.
+    packed = torch.as_strided(
+        raw,
+        size=(num_blocks, num_kv_heads, block_size, content * 2),
+        stride=(
+            page_bytes,
+            content * 2,
+            num_kv_heads * content * 2,
+            1,
+        ),
+        storage_offset=layer_offset_bytes,
+    ).view(torch.bfloat16)
+
+    patch_bind_kv_cache.bind_kv_cache_to_layers(
+        {"draft.0": packed},
+        {"draft.0": layer},
+    )
+
+    key_cache, value_cache = layer.kv_cache
+    assert key_cache.shape == (num_blocks, block_size, num_kv_heads, head_size)
+    assert value_cache.shape == key_cache.shape
+    assert key_cache.stride() == (
+        page_bytes // 2,
+        num_kv_heads * head_size,
+        head_size,
+        1,
+    )
+    assert value_cache.stride() == key_cache.stride()
+    assert key_cache.data_ptr() == packed.data_ptr()
+    assert value_cache.data_ptr() == key_cache.data_ptr() + block_size * num_kv_heads * head_size * 2
+    key_cache.fill_(1.0)
+    value_cache.fill_(2.0)
+    assert torch.all(key_cache == 1.0)
+    assert torch.all(value_cache == 2.0)
+
+
 def test_patch_bind_kv_cache_does_not_expose_legacy_bind_kv_cache() -> None:
     assert not hasattr(patch_bind_kv_cache, "bind_kv_cache")
