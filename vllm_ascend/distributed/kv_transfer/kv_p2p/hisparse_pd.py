@@ -1083,15 +1083,27 @@ class _QSAHiSparsePullThread(_HiSparsePullThread):
                     required = cdiv(min(req.local_num_prompt_tokens, req.remote_num_prompt_tokens), page_size)
                     cached = req.num_computed_tokens // page_size
                     local_end = cached + len(req.local_block_ids[local]) * local_scale
+                    if req.local_full_block_ids:
+                        # HiSparse host groups may retain cached prefix blocks in
+                        # the full table even when the reconciled local computed
+                        # token count is zero.
+                        local_end = max(
+                            local_end,
+                            len(req.local_full_block_ids[local]) * local_scale,
+                        )
                     remote_end = len(req.remote_block_ids[remote]) * remote_scale
                     if min(local_end, remote_end) < required:
+                        local_blocks = len(req.local_block_ids[local])
+                        local_full_blocks = len(req.local_full_block_ids[local]) if req.local_full_block_ids else 0
+                        remote_blocks = len(req.remote_block_ids[remote])
                         raise ValueError(
                             f"HiSparse block tables do not cover request {request_id!r}, group {local}: "
                             f"required={required} cached={cached} local_end={local_end} remote_end={remote_end} "
                             f"local_prompt={req.local_num_prompt_tokens} remote_prompt={req.remote_num_prompt_tokens} "
-                            f"num_computed_tokens={req.num_computed_tokens} local_blocks={len(req.local_block_ids[local])} "
-                            f"remote_blocks={len(req.remote_block_ids[remote])} page_size={page_size} "
-                            f"local_scale={local_scale} remote_scale={remote_scale} remote_group={remote}"
+                            f"num_computed_tokens={req.num_computed_tokens} local_blocks={local_blocks} "
+                            f"local_full_blocks={local_full_blocks} remote_blocks={remote_blocks} "
+                            f"page_size={page_size} local_scale={local_scale} "
+                            f"remote_scale={remote_scale} remote_group={remote}"
                         )
         except Exception as exc:
             return {}, exc

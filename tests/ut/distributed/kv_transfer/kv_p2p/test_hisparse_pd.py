@@ -509,6 +509,29 @@ def test_qsa_pull_requires_all_uncached_pages(host, cached, local, expected, ind
     thread.executor.submit.assert_called_once()
 
 
+def test_qsa_pull_allows_retained_host_prefix_with_zero_reconciled_hit():
+    thread = make_thread(thread_cls=_QSAHiSparsePullThread)
+    group = thread.kv_cache_config.kv_cache_groups[0]
+    group.host_resident = True
+    group.role = "hisparse_source"
+    req = replace(
+        make_req_meta(local=([5],)),
+        local_full_block_ids=([4, 5],),
+        local_num_prompt_tokens=32,
+        remote_num_prompt_tokens=32,
+        num_computed_tokens=0,
+        num_external_tokens=32,
+    )
+    meta = make_metadata_groups(pp_metadata=make_pp_metadata(layer_block_sizes=[16]))
+    thread.remote_layer_index_pairs = {meta.engine_id: {0: [(0, 0)]}}
+    thread.remote_tp_rank_groups = {meta.engine_id: {0: {(0, 0): [[0]]}}}
+    thread.executor = MagicMock()
+    _, error = thread._submit_transfer_group(meta.engine_id, meta, {"req": req})
+    assert error is None
+    buckets = thread.executor.submit.call_args.args[-1]
+    assert buckets[0][(0, 0)] == [("req", [5], [21])]
+
+
 def test_pull_rejects_block_count_mismatch_before_split_reads():
     thread, remote = pull_layout()
     entries = {(0, 0): [("req", [1], [2, 3])]}
