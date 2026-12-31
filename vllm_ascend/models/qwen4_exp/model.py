@@ -19,7 +19,6 @@ from itertools import islice
 from typing import TYPE_CHECKING
 
 import torch
-from torch._higher_order_ops.effects import _EffectType, _register_effectful_op
 from typing_extensions import Self
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
@@ -289,8 +288,10 @@ direct_register_custom_op(
     fake_impl=_record_mtp_hidden_fake,
     mutates_args=[],
 )
-# The drafter reads the model-owned buffer after the target graph completes.
-_register_effectful_op(torch.ops.vllm.qwen4_exp_record_mtp_hidden.default, _EffectType.ORDERED)
+# Do not mark this as an effectful op: with_effects() captures the OpOverload
+# object in FX node args, and npugraph_ex's full-cudagraph graph serializer
+# cannot pickle it. The op's returned tensor feeds the model output, so the op
+# stays in the graph and completes before the drafter reads the buffer.
 
 
 def _try_fused_vocab_embedding(embed: torch.nn.Module | None, input_ids: torch.Tensor) -> torch.Tensor | None:
