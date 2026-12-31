@@ -8,7 +8,7 @@ import math
 import torch
 from vllm.triton_utils import tl, triton
 
-STATE_IO_BLOCK_SIZE = 1024
+STATE_IO_BLOCK_SIZE = 8192
 
 
 @triton.jit
@@ -29,18 +29,18 @@ def _gather_ssm_states_kernel(
     mask = offsets < row_size
 
     has_initial_state = tl.load(has_initial_state_ptr + batch_idx * stride_has_initial_state).to(tl.int1)
-    state_idx = tl.load(
-        indices_ptr + batch_idx * stride_indices,
-        mask=has_initial_state,
-        other=0,
-    ).to(tl.int64)
-
-    values = tl.load(
-        state_ptr + state_idx * stride_state_batch + offsets,
-        mask=mask & has_initial_state,
-        other=0.0,
-    )
-    tl.store(output_ptr + batch_idx * row_size + offsets, values, mask=mask)
+    # Keep the runtime flag out of the vector load mask on Ascend. Cold
+    # requests must not read the cache or require a valid state index.
+    if has_initial_state:
+        state_idx = tl.load(indices_ptr + batch_idx * stride_indices).to(tl.int64)
+        values = tl.load(
+            state_ptr + state_idx * stride_state_batch + offsets,
+            mask=mask,
+            other=0.0,
+        )
+        tl.store(output_ptr + batch_idx * row_size + offsets, values, mask=mask)
+    else:
+        tl.store(output_ptr + batch_idx * row_size + offsets, tl.full((BLOCK_SIZE,), 0, tl.float32), mask=mask)
 
 
 @triton.jit
@@ -130,15 +130,15 @@ def gather_ssm_states(
 ) -> torch.Tensor:
     """Gather selected rows from a state cache with a padded batch stride.
 
-    Unlike ``state[indices]`` or ``index_select``, this kernel reads only the
-    requested rows. ``has_initial_state=False`` produces a zero row without
-    reading the state cache.
+    Requests with ``has_initial_state=False`` return zeros without reading
+    the corresponding cache row.
 
     ``state`` has shape ``[num_state_rows, *inner_dims]``. The inner
     dimensions must be contiguous; only ``state.stride(0)`` may include
     physical page padding. ``indices`` select physical state rows and may be
-    unsorted or non-contiguous. Callers must provide valid row IDs. The
-    optional ``output_dtype`` only changes the gathered output dtype.
+    unsorted or non-contiguous. IDs for requests with initial state must be in
+    ``[0, state.shape[0])``. The optional ``output_dtype`` only changes the
+    gathered output dtype.
     """
     _validate_gather_inputs(state, indices, has_initial_state)
 
