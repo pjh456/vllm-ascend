@@ -1433,10 +1433,12 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                     kv_cache[3].view(torch.float8_e8m0fnu).unflatten(-1, (self.head_size, 2)),
                     is_c4=kv_format is QSAKVCacheFormat.MXFP4_C4,
                 )
+            # The branch applies the output gate during QKV projection, so no
+            # gate_out buffer reaches _dispatch_qsa; a separate result buffer
+            # is still safe because forward returns whatever dispatch gives back.
             allow_separate_result = bool(
-                gate_out is not None
-                and len(request_plan.union_batches) == 1
-                and not request_plan.decode_spans
+                len(getattr(request_plan, "union_batches", ())) == 1
+                and not getattr(request_plan, "decode_spans", None)
                 and getattr(request_plan, "covered_rows", -1) == num_tokens
             )
             dispatch_kwargs: dict[str, Any] = {"allow_separate_result": True} if allow_separate_result else {}
