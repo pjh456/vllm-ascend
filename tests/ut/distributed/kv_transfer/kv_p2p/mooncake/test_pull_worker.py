@@ -2868,6 +2868,38 @@ def test_interleaved_dcp_does_not_copy_a_fully_cached_partial_block() -> None:
     )
 
 
+def test_host_retained_prefix_aligns_remote_pages_to_new_tail() -> None:
+    thread = make_thread(
+        layer_block_sizes=[128],
+        kv_cache_specs=[make_full_spec(block_size=128)],
+        block_size_scales=[[1]],
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=128)
+        ),
+    )
+    result = thread._compute_group_block_ids(
+        request_id="request",
+        remote_tp_rank_groups=[[0]],
+        remote_dcp_size=1,
+        group_index=0,
+        local_block_size=128,
+        remote_block_size=1536,
+        local_group_block_ids=[103, 104],
+        local_full_group_block_ids=[100, 101, 102, 103, 104],
+        remote_group_block_ids=[20],
+        local_num_prompt_tokens=528,
+        remote_num_prompt_tokens=527,
+        num_computed_tokens=0,
+        local_block_size_scale=1,
+        remote_block_size_scale=12,
+        spec=make_full_spec(block_size=128),
+        selection_index=0,
+        remote_interleave_size=128,
+        include_last_prompt_token=True,
+    )
+    assert result == [(0, [103, 104], [243, 244])]
+
+
 @pytest.mark.parametrize(
     ("computed", "local_ids", "remote_ids"),
     [(0, [40, 41, 42, 43, 68, 69], [41, 47, 53, 59, 65, 71]), (1024, [68, 69], [65, 71])],
