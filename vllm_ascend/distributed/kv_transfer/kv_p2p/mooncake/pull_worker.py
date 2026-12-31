@@ -1121,6 +1121,20 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 remote_kernel_block_ids = self._expand_block_ids(remote_group_block_ids, remote_block_size_scale)
                 kernel_block_size = local_block_size // local_block_size_scale
                 remote_start_block_idx = num_computed_tokens // kernel_block_size
+                if include_last_prompt_token and local_full_group_block_ids:
+                    # HiSparse host groups retain a longer host-tier prefix hit
+                    # even when the scheduler reconciles the request's local
+                    # computed tokens to zero because another group missed.
+                    # Those cached blocks stay at the front of the full block
+                    # table; local_group_block_ids holds only the newly
+                    # allocated tail that the external transfer must fill.
+                    full_kernel_block_ids = self._expand_block_ids(
+                        local_full_group_block_ids, local_block_size_scale
+                    )
+                    retained_prefix_pages = max(
+                        len(full_kernel_block_ids) - len(local_kernel_block_ids), 0
+                    )
+                    remote_start_block_idx = max(remote_start_block_idx, retained_prefix_pages)
                 remote_kernel_block_ids = remote_kernel_block_ids[remote_start_block_idx:]
         elif isinstance(params, MambaManager.Params):
             local_kernel_block_ids = [local_group_block_ids[-params.num_speculative_blocks - 1]]
