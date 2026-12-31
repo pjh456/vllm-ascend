@@ -1085,7 +1085,14 @@ class _QSAHiSparsePullThread(_HiSparsePullThread):
                     local_end = cached + len(req.local_block_ids[local]) * local_scale
                     remote_end = len(req.remote_block_ids[remote]) * remote_scale
                     if min(local_end, remote_end) < required:
-                        raise ValueError(f"HiSparse block tables do not cover request {request_id!r}, group {local}")
+                        raise ValueError(
+                            f"HiSparse block tables do not cover request {request_id!r}, group {local}: "
+                            f"required={required} cached={cached} local_end={local_end} remote_end={remote_end} "
+                            f"local_prompt={req.local_num_prompt_tokens} remote_prompt={req.remote_num_prompt_tokens} "
+                            f"num_computed_tokens={req.num_computed_tokens} local_blocks={len(req.local_block_ids[local])} "
+                            f"remote_blocks={len(req.remote_block_ids[remote])} page_size={page_size} "
+                            f"local_scale={local_scale} remote_scale={remote_scale} remote_group={remote}"
+                        )
         except Exception as exc:
             return {}, exc
         return super()._submit_transfer_group(remote_engine_id, remote_metadata, requests, selection_index_offset)
