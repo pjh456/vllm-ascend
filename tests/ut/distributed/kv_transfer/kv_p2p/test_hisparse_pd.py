@@ -812,6 +812,58 @@ def test_sdma_pull_stages_host_reads_in_bounded_batches():
     ]
 
 
+def test_sdma_pull_stages_host_reads_through_host_bounce_buffer():
+    thread = make_thread(thread_cls=_HiSparsePullThread)
+    thread.engine = NS()
+    thread._host_staging_lock = threading.Lock()
+
+    def fake_acl_memcpy(dst, dst_len, src, src_len, kind):
+        assert dst_len == src_len
+        assert kind == 2
+        ctypes.memmove(dst, src, dst_len)
+        return 0
+
+    thread._acl_memcpy = MagicMock(side_effect=fake_acl_memcpy)
+    staging = ctypes.create_string_buffer(4)
+    bounce = ctypes.create_string_buffer(4)
+    destinations = ctypes.create_string_buffer(8)
+    staging_ptr = ctypes.addressof(staging)
+    bounce_ptr = ctypes.addressof(bounce)
+    dest_ptr = ctypes.addressof(destinations)
+    thread._host_staging_ptr = staging_ptr
+    thread._host_staging_bytes = len(staging)
+    thread._host_bounce_ptr = bounce_ptr
+    thread._host_bounce_bytes = len(bounce)
+    transfers: list[tuple[list[int], list[int], list[int]]] = []
+
+    def fake_read(engine, session_id, local, remote, lengths):
+        assert session_id == "peer:9000"
+        transfers.append((local.tolist(), remote.tolist(), lengths.tolist()))
+        for local_addr, remote_addr, length in zip(local.tolist(), remote.tolist(), lengths.tolist(), strict=True):
+            fill = {3000: 0x11, 3004: 0x22, 4000: 0x33}[remote_addr]
+            ctypes.memset(local_addr, fill, length)
+        return 0
+
+    with patch.object(hisparse_pd_module, "batch_transfer_sync_read", side_effect=fake_read):
+        ranges, byte_count = thread._execute_staged_host_reads(
+            "peer:9000",
+            [np.array([dest_ptr, dest_ptr + 6], dtype=np.uint64)],
+            [np.array([3000, 4000], dtype=np.uint64)],
+            [np.array([6, 2], dtype=np.uint64)],
+        )
+
+    assert (ranges, byte_count) == (2, 8)
+    assert transfers == [
+        ([staging_ptr], [3000], [4]),
+        ([staging_ptr, staging_ptr + 2], [3004, 4000], [2, 2]),
+    ]
+    assert [call.args for call in thread._acl_memcpy.call_args_list] == [
+        (bounce_ptr, 4, staging_ptr, 4, 2),
+        (bounce_ptr, 4, staging_ptr, 4, 2),
+    ]
+    assert bytes(destinations.raw) == bytes([0x11] * 4 + [0x22] * 2 + [0x33] * 2)
+
+
 def test_memfabric_layout_validation_distinguishes_p_and_d():
     cache = NS(hisparse_host_num_blocks=None)
     validate_hisparse_pd_config(NS(is_kv_consumer=False), cache)

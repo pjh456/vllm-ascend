@@ -509,12 +509,14 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         qsa: bool = False,
         qsa_c8_layers: dict[int, _QSAC8Layer] | None = None,
         host_staging: tuple[int, int] | None = None,
+        host_bounce: tuple[int, int] | None = None,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
         self._qsa = qsa
         self._qsa_c8_layers = qsa_c8_layers or {}
         self._host_staging_ptr, self._host_staging_bytes = host_staging or (0, 0)
+        self._host_bounce_ptr, self._host_bounce_bytes = host_bounce or (0, 0)
         self._host_staging_lock = threading.Lock()
         self._acl_memcpy = None
 
@@ -792,16 +794,36 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                 )
                 if ret != 0:
                     raise RuntimeError(f"HiSparse staged host read failed with ret={ret} for session {session_id}")
-                for dst_ptr, src_offset, copy_length in zip(copy_dsts, copy_offsets, batch_lengths, strict=True):
+                bounce_ptr = getattr(self, "_host_bounce_ptr", 0)
+                if bounce_ptr:
+                    bounce_bytes = getattr(self, "_host_bounce_bytes", 0)
+                    if bounce_bytes < used:
+                        raise RuntimeError(f"HiSparse host bounce buffer is too small: {bounce_bytes} < {used}")
+                    # One synchronous D2H copy per staging window avoids a driver call per page.
                     rc = self._acl_memcpy(
-                        dst_ptr,
-                        copy_length,
-                        staging_ptr + src_offset,
-                        copy_length,
+                        bounce_ptr,
+                        used,
+                        staging_ptr,
+                        used,
                         _ACL_MEMCPY_DEVICE_TO_HOST,
                     )
                     if rc != 0:
                         raise RuntimeError(f"HiSparse staged host copy failed with rc={rc} for session {session_id}")
+                    for dst_ptr, src_offset, copy_length in zip(copy_dsts, copy_offsets, batch_lengths, strict=True):
+                        ctypes.memmove(dst_ptr, bounce_ptr + src_offset, copy_length)
+                else:
+                    for dst_ptr, src_offset, copy_length in zip(copy_dsts, copy_offsets, batch_lengths, strict=True):
+                        rc = self._acl_memcpy(
+                            dst_ptr,
+                            copy_length,
+                            staging_ptr + src_offset,
+                            copy_length,
+                            _ACL_MEMCPY_DEVICE_TO_HOST,
+                        )
+                        if rc != 0:
+                            raise RuntimeError(
+                                f"HiSparse staged host copy failed with rc={rc} for session {session_id}"
+                            )
         return int(lengths.size), int(lengths.sum())
 
     def _append_host_layer_reads(
@@ -1294,6 +1316,9 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
         self._host_staging_tensor: torch.Tensor | None = None
         self._host_staging_ptr = 0
         self._host_staging_bytes = 0
+        self._host_bounce_tensor: torch.Tensor | None = None
+        self._host_bounce_ptr = 0
+        self._host_bounce_bytes = 0
         if self._uses_sdma_host_staging():
             staging = torch.empty(
                 _HOST_STAGING_BYTES,
@@ -1303,10 +1328,15 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
             self._host_staging_tensor = staging
             self._host_staging_ptr = int(staging.data_ptr())
             self._host_staging_bytes = int(staging.numel())
+            bounce = torch.empty(_HOST_STAGING_BYTES, dtype=torch.uint8, device="cpu", pin_memory=True)
+            self._host_bounce_tensor = bounce
+            self._host_bounce_ptr = int(bounce.data_ptr())
+            self._host_bounce_bytes = int(bounce.numel())
             logger.info(
-                "HiSparse PD SDMA host staging enabled: %d bytes at %#x",
+                "HiSparse PD SDMA host staging enabled: %d bytes at %#x (bounce at %#x)",
                 self._host_staging_bytes,
                 self._host_staging_ptr,
+                self._host_bounce_ptr,
             )
         if self.kv_transfer_config.is_kv_consumer:
             self._prepare_destination_caches(caches, transfer_group_ids)
@@ -1471,6 +1501,7 @@ class _HiSparsePDWorker(_HiSparseDestinationCaches, _MemFabricPullWorker):
 
     def _build_recving_thread(self, thread_cls, ready_event, **kwargs):
         kwargs.setdefault("host_staging", (self._host_staging_ptr, self._host_staging_bytes))
+        kwargs.setdefault("host_bounce", (self._host_bounce_ptr, self._host_bounce_bytes))
         return super()._build_recving_thread(thread_cls, ready_event, **kwargs)
 
     def _create_recving_thread(self, ready_event: threading.Event) -> MooncakePullRecvingThread:
