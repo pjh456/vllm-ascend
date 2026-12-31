@@ -661,6 +661,16 @@ def test_fused_pack_store_short_circuits_pack_and_store_rows(monkeypatch):
     store_mock.assert_not_called()
 
 
+def test_gather_prefill_cache_uses_device_cache_keyword():
+    import inspect
+
+    from vllm.v1.hisparse.runtime import HiSparseRuntime
+
+    params = inspect.signature(HiSparseRuntime.gather_prefill_cache).parameters
+    assert "device_cache" in params
+    assert "resident_cache" not in params
+
+
 def test_prefill_gpu_sources_uses_plan_first_request():
     from vllm.v1.hisparse.runtime import HiSparseCacheHandle
 
@@ -728,7 +738,7 @@ def test_sparse_pruned_chunked_prefill_staging_bounds_blocks_and_preserves_kv(mo
     host_kv = torch.arange(total_blocks * block_size * 16, dtype=torch.bfloat16).view(total_blocks, block_size, 16)
     resident_kv = torch.full((1, block_size, 16), -7.0, dtype=torch.bfloat16)
 
-    def fake_gather(source_cache, sub_plan, resident_cache=None):
+    def fake_gather(source_cache, sub_plan, device_cache=None):
         sub_blocks = sub_plan.row_ids.shape[1] // block_size
         out = torch.zeros((sub_blocks, block_size, source_cache.shape[-1]), dtype=source_cache.dtype)
         flat_src = source_cache.view(-1, source_cache.shape[-1])
@@ -737,10 +747,10 @@ def test_sparse_pruned_chunked_prefill_staging_bounds_blocks_and_preserves_kv(mo
         mmask = sub_plan.miss_mask[0].bool()
         valid_host = mmask & (rids >= 0)
         flat_out[valid_host] = flat_src[rids[valid_host].long()]
-        if sub_plan.gpu_row_ids is not None and resident_cache is not None:
+        if sub_plan.gpu_row_ids is not None and device_cache is not None:
             gids = sub_plan.gpu_row_ids[0]
             valid_gpu = gids >= 0
-            flat_out[valid_gpu] = resident_cache.view(-1, source_cache.shape[-1])[gids[valid_gpu].long()]
+            flat_out[valid_gpu] = device_cache.view(-1, source_cache.shape[-1])[gids[valid_gpu].long()]
         return out
 
     # Req 0 selects group 4*32=128 (col 4 -> block 5 GPU-resident) and tail in col 10 (block 11).
