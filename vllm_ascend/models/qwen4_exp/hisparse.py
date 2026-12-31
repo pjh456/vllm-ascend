@@ -608,7 +608,7 @@ def run_qsa_hisparse(
     if plan is not None and (needs_chunking or needs_sparse_prune):
         resident_cache = None
         if cache.view is not None and cache.block_table is not None:
-            cache.ensure_prefill_gpu_sources(plan, metadata.num_decodes)
+            cache.ensure_prefill_gpu_sources(plan)
             resident_cache = cache.view.cache
         requests = metadata.req_id_per_token[num_decode_tokens:num_tokens]
         if metadata.num_decodes > 0:
