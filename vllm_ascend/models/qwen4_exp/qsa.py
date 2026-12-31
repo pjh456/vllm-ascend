@@ -3319,12 +3319,14 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         transfer = self.vllm_config.kv_transfer_config
         # Small-M projections may change draft logits. Limit the optimization
         # to dedicated prefill producers, never local generation or consumers.
+        additional_config = getattr(self.vllm_config, "additional_config", None) or {}
         return (
             transfer is not None
             and transfer.kv_role == "kv_producer"
             and self.is_mtp_qsa
             and self.hisparse_cache is None
             and self.vllm_config.attention_config.hisparse_config is None
+            and not bool(additional_config.get("enable_shared_expert_dp", False))
             and parallel.tensor_parallel_size in (1, 2, 4)
             and parallel.data_parallel_size == 1
             and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
