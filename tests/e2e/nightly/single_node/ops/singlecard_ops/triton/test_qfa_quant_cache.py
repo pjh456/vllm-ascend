@@ -5,8 +5,8 @@
 import pytest
 import torch
 import torch_npu
-
 from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.dcp_test_utils import assert_dcp_close
+
 from vllm_ascend.attention.attention_int8_gqa import (
     qfa_int8_packet_shapes_and_dtypes,
     qfa_int8_page_size_bytes,

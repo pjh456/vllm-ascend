@@ -106,19 +106,30 @@ def _ocfg(ex: Any = None, r: int = 0, ws: int = 4, lws: int | None = None, **kw:
         canonical_kv_replicas=kw.pop("canonical_kv_replicas", 1),
     )
     g = (config.OffloadingGroupConfig(16, ("l0.idx",), 1),)
-    mc = (config.OffloadingModelConfig("ds", "bfloat16"), config.OffloadingCacheConfig(16, 1))
+    mc = (
+        config.OffloadingModelConfig("ds", "bfloat16"),
+        config.OffloadingCacheConfig(16, 1, **({} if vllm_version_is("0.36.0") else {"hash_algo": "sha256"})),
+    )
     extra = dict(EX32) if ex is None else ex
     return config.OffloadingConfig(g, ALIGN, False, extra, kw.pop("eid", "e-t91"), *mc, p, **ckw)
 
 
 def _vcfg(*, tp: int = 4, eid: str | None = "e", kvt: Any = None, **kw: Any) -> NS:
     use_mla, ws, nn = kw.pop("use_mla", True), kw.pop("ws", tp), kw.pop("nnodes", 1)
-    p: dict[str, Any] = dict(pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1)
+    p: dict[str, Any] = dict(
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+        decode_context_parallel_size=1,
+        max_dcp_size=1,
+    )
     p.update(data_parallel_index=0, data_parallel_size=1, data_parallel_rank_local=0, distributed_executor_backend="mp")
     p.update(rank=0, world_size=ws, tensor_parallel_size=tp, local_world_size=ws // max(1, nn), nnodes_within_dp=nn)
     p.update(kw)
+    if "max_dcp_size" not in kw:
+        p["max_dcp_size"] = p.get("decode_context_parallel_size", 1)
     cc = NS(block_size=16, cache_dtype="auto", kv_cache_layout="LBHNC", enable_prefix_caching=True)
     cc.prefix_cache_retention_interval, cc.prefix_match_unit = 0, None
+    cc.prefix_caching_hash_algo = "sha256"
     mc = NS(use_mla=use_mla, model="ds", dtype=torch.bfloat16, max_model_len=4096, get_total_num_kv_heads=lambda: 1)
     if kvt is None:
         kvt = NS(engine_id=eid, kv_connector="OffloadingConnector", kv_connector_extra_config=dict(EX32))

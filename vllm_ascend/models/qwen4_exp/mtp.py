@@ -36,7 +36,8 @@ from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_re
 from vllm_ascend.ops.triton.qwen4_exp import mtp_sampling as _mtp_sampling  # noqa: F401
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 
-from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
+from .hc_fused import AscendTextGatedResidual
+
 # Import the target wrapper first so the upstream decoder resolves Ascend QSA
 # and HyperConnection components before the MTP module is initialized.
 from .model import _prepare_lm_head_nz, _try_fused_vocab_embedding, filter_skipped_qsa_scales
@@ -207,7 +208,8 @@ def _make_draft_vllm_config(
         )
     # Restore the live shared CacheConfig after draft validation so MTP QSA
     # indexer caches observe later hybrid block_size updates during KV planning.
-    draft_vllm_config.cache_config = orig_cache_config
+    if any(hasattr(orig_cache_config, attr) for attr in ("cache_dtype", "use_replayssm", "use_kda_recoverssm")):
+        draft_vllm_config.cache_config = orig_cache_config
     _remap_modelslim_mtp_layer_ids(
         draft_vllm_config.quant_config,
         mtp_start_layer_idx,
@@ -259,7 +261,7 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         AscendTextGatedResidual.adapt_mtp_mixer(self.hyper_connection_mixer)
         # Direct quant_method.apply bypasses LoRA linear wrappers.
-        self._fuse_mtp_entry = vllm_config.lora_config is None
+        self._fuse_mtp_entry = getattr(vllm_config, "lora_config", None) is None
         _replace_mtp_entry_fc_with_replicated(self)
 
     def set_prefill_rows(self, rows: torch.Tensor) -> None:
@@ -554,6 +556,8 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
     def process_weights_after_loading(self) -> None:
         # Keep entry projection weights in ND so both FP16 and BF16 use the
         # baseline matmul path at decode shapes such as M=80.
+        from .hc_fused import prepare_model_textgr_weights
+
         parent_hook = getattr(super(), "process_weights_after_loading", None)
         if parent_hook is not None:
             parent_hook()

@@ -2873,9 +2873,7 @@ def test_host_retained_prefix_aligns_remote_pages_to_new_tail() -> None:
         layer_block_sizes=[128],
         kv_cache_specs=[make_full_spec(block_size=128)],
         block_size_scales=[[1]],
-        vllm_config=SimpleNamespace(
-            parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=128)
-        ),
+        vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=128)),
     )
     result = thread._compute_group_block_ids(
         request_id="request",

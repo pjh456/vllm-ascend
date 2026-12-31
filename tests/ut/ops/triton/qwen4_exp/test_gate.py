@@ -199,16 +199,11 @@ def test_qsa_gate_module_defines_each_top_level_name_once():
     """Guard against merge leftovers shadowing the fused gate/kernel definitions."""
     source = Path(__file__).resolve().parents[5] / "vllm_ascend/ops/triton/qwen4_exp/gate.py"
     tree = ast.parse(source.read_text(encoding="utf-8"))
-    names = [
-        node.name
-        for node in tree.body
-        if isinstance(node, (ast.FunctionDef, ast.ClassDef))
-    ]
+    names = [node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef))]
     duplicates = sorted({name for name in names if names.count(name) > 1})
     assert duplicates == []
     # The active kernel must accept the full stride set used by _launch_gate_kernel.
     kernel = next(
-        node for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_qsa_sigmoid_mul_kernel"
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_qsa_sigmoid_mul_kernel"
     )
     assert len(kernel.args.args) == 23
