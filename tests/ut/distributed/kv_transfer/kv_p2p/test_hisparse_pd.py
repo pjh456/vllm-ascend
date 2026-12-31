@@ -864,6 +864,119 @@ def test_sdma_pull_stages_host_reads_through_host_bounce_buffer():
     assert bytes(destinations.raw) == bytes([0x11] * 4 + [0x22] * 2 + [0x33] * 2)
 
 
+def test_sdma_pull_stages_host_reads_with_acl_batch_copy():
+    thread = make_thread(thread_cls=_HiSparsePullThread)
+    thread.engine = NS()
+    thread._host_staging_lock = threading.Lock()
+    thread._host_staging_device = 0
+    thread._acl_memcpy = MagicMock()
+    staging = ctypes.create_string_buffer(4)
+    destinations = ctypes.create_string_buffer(8)
+    staging_ptr = ctypes.addressof(staging)
+    dest_ptr = ctypes.addressof(destinations)
+    thread._host_staging_ptr = staging_ptr
+    thread._host_staging_bytes = len(staging)
+    thread._host_bounce_ptr = 0
+    thread._host_bounce_bytes = 0
+    batch_calls: list[tuple[int, int, int]] = []
+    batch_type = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_size_t,
+        ctypes.POINTER(hisparse_pd_module._AclrtMemcpyBatchAttr),
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    )
+
+    def fake_batch(dsts, maxs, srcs, sizes, count, attrs, attrs_indexes, num_attrs, fail_index):
+        assert attrs[0].dstLoc.id == 0
+        assert attrs[0].dstLoc.type == 0
+        assert attrs[0].srcLoc.id == 0
+        assert attrs[0].srcLoc.type == 1
+        assert attrs_indexes[0] == 0
+        assert num_attrs == 1
+        batch_calls.append((count, sizes[0], maxs[0]))
+        for index in range(count):
+            assert maxs[index] == sizes[index]
+            ctypes.memmove(dsts[index], srcs[index], sizes[index])
+        fail_index[0] = ctypes.c_size_t(-1).value
+        return 0
+
+    thread._acl_memcpy_batch = batch_type(fake_batch)
+    transfers: list[tuple[list[int], list[int], list[int]]] = []
+
+    def fake_read(engine, session_id, local, remote, lengths):
+        assert session_id == "peer:9000"
+        transfers.append((local.tolist(), remote.tolist(), lengths.tolist()))
+        for local_addr, remote_addr, length in zip(local.tolist(), remote.tolist(), lengths.tolist(), strict=True):
+            fill = {3000: 0x11, 3004: 0x22, 4000: 0x33}[remote_addr]
+            ctypes.memset(local_addr, fill, length)
+        return 0
+
+    with patch.object(hisparse_pd_module, "batch_transfer_sync_read", side_effect=fake_read):
+        ranges, byte_count = thread._execute_staged_host_reads(
+            "peer:9000",
+            [np.array([dest_ptr, dest_ptr + 6], dtype=np.uint64)],
+            [np.array([3000, 4000], dtype=np.uint64)],
+            [np.array([6, 2], dtype=np.uint64)],
+        )
+
+    assert (ranges, byte_count) == (2, 8)
+    assert transfers == [
+        ([staging_ptr], [3000], [4]),
+        ([staging_ptr, staging_ptr + 2], [3004, 4000], [2, 2]),
+    ]
+    assert batch_calls == [(1, 4, 4), (2, 2, 2)]
+    assert bytes(destinations.raw) == bytes([0x11] * 4 + [0x22] * 2 + [0x33] * 2)
+
+
+def test_reorder_host_pages_vectorized_matches_scalar():
+    tokens, kv_heads, row_bytes = 16, 2, 16
+    components = ((8, 0), (8, 8))
+    page_bytes = tokens * row_bytes
+    stride = page_bytes + 13
+    pages_count = 300
+    blocks = list(range(pages_count))
+    rng = np.random.default_rng(7)
+    initial = rng.integers(0, 256, size=pages_count * stride, dtype=np.uint8)
+    for token_major in (False, True):
+        scalar_buf = ctypes.create_string_buffer(initial.tobytes(), len(initial))
+        vector_buf = ctypes.create_string_buffer(initial.tobytes(), len(initial))
+        scalar_base = ctypes.addressof(scalar_buf)
+        vector_base = ctypes.addressof(vector_buf)
+        scalar_pages = {
+            scalar_base + block * stride: (
+                tokens,
+                row_bytes,
+                kv_heads,
+                components,
+                token_major,
+                scalar_base,
+                stride,
+            )
+            for block in blocks
+        }
+        vector_pages = {
+            vector_base + block * stride: (
+                tokens,
+                row_bytes,
+                kv_heads,
+                components,
+                token_major,
+                vector_base,
+                stride,
+            )
+            for block in blocks
+        }
+        _HiSparsePullThread._reorder_host_pages_scalar(scalar_pages)
+        _HiSparsePullThread._reorder_host_pages(vector_pages)
+        assert vector_buf.raw == scalar_buf.raw
+
+
 def test_memfabric_layout_validation_distinguishes_p_and_d():
     cache = NS(hisparse_host_num_blocks=None)
     validate_hisparse_pd_config(NS(is_kv_consumer=False), cache)
