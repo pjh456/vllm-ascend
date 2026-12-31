@@ -89,11 +89,28 @@ class _MLAComponent(NamedTuple):
     token_major: bool = False
 
 
-_HostPageLayout = tuple[int, int, int, tuple[tuple[int, int], ...], bool]
+_HostPageLayout = tuple[int, int, int, tuple[tuple[int, int], ...], bool, int, int]
 
 # A bounded device staging window works around SDMA's lack of Host DRAM MR support.
 _HOST_STAGING_BYTES = 64 * 1024 * 1024
 _ACL_MEMCPY_DEVICE_TO_HOST = 2
+_ACL_MEMCPY_BATCH_MAX_RANGES = 4096
+_ACL_MEM_LOCATION_TYPE_HOST = 0
+_ACL_MEM_LOCATION_TYPE_DEVICE = 1
+_HOST_REORDER_CHUNK_PAGES = 128
+_HOST_REORDER_MAX_CHUNK_BYTES = 16 * 1024 * 1024
+
+
+class _AclrtMemLocation(ctypes.Structure):
+    _fields_ = [("id", ctypes.c_uint32), ("type", ctypes.c_int)]
+
+
+class _AclrtMemcpyBatchAttr(ctypes.Structure):
+    _fields_ = [
+        ("dstLoc", _AclrtMemLocation),
+        ("srcLoc", _AclrtMemLocation),
+        ("rsv", ctypes.c_uint8 * 16),
+    ]
 
 
 @dataclass(frozen=True)
@@ -510,6 +527,7 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         qsa_c8_layers: dict[int, _QSAC8Layer] | None = None,
         host_staging: tuple[int, int] | None = None,
         host_bounce: tuple[int, int] | None = None,
+        host_staging_device: int | None = None,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
@@ -517,8 +535,12 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         self._qsa_c8_layers = qsa_c8_layers or {}
         self._host_staging_ptr, self._host_staging_bytes = host_staging or (0, 0)
         self._host_bounce_ptr, self._host_bounce_bytes = host_bounce or (0, 0)
+        self._host_staging_device = host_staging_device
         self._host_staging_lock = threading.Lock()
         self._acl_memcpy = None
+        self._acl_memcpy_batch = None
+        self._acl_memcpy_batch_unavailable = False
+        self._acl_memcpy_batch_warned = False
 
     def _get_layer_remote_tp_rank_groups(
         self,
@@ -794,6 +816,8 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                 )
                 if ret != 0:
                     raise RuntimeError(f"HiSparse staged host read failed with ret={ret} for session {session_id}")
+                if self._copy_host_window_batch(staging_ptr, copy_dsts, copy_offsets, batch_lengths):
+                    continue
                 bounce_ptr = getattr(self, "_host_bounce_ptr", 0)
                 if bounce_ptr:
                     bounce_bytes = getattr(self, "_host_bounce_bytes", 0)
@@ -825,6 +849,86 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                                 f"HiSparse staged host copy failed with rc={rc} for session {session_id}"
                             )
         return int(lengths.size), int(lengths.sum())
+
+    def _get_acl_memcpy_batch(self):
+        existing = getattr(self, "_acl_memcpy_batch", None)
+        if existing is not None:
+            return existing
+        if getattr(self, "_acl_memcpy_batch_unavailable", False):
+            return None
+        if getattr(self, "_host_staging_device", None) is None:
+            return None
+        try:
+            lib = ctypes.CDLL("libascendcl.so")
+            fn = lib.aclrtMemcpyBatch
+            fn.argtypes = [
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.c_size_t,
+                ctypes.POINTER(_AclrtMemcpyBatchAttr),
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_size_t),
+            ]
+            fn.restype = ctypes.c_int
+        except (OSError, AttributeError):
+            self._acl_memcpy_batch_unavailable = True
+            return None
+        self._acl_memcpy_batch = fn
+        return fn
+
+    def _copy_host_window_batch(
+        self,
+        staging_ptr: int,
+        copy_dsts: list[int],
+        copy_offsets: list[int],
+        batch_lengths: list[int],
+    ) -> bool:
+        """Copy one staging window directly into host pages with a batched D2H call."""
+        fn = self._get_acl_memcpy_batch()
+        device = getattr(self, "_host_staging_device", None)
+        if fn is None or device is None or not copy_dsts:
+            return False
+        attr = _AclrtMemcpyBatchAttr()
+        attr.dstLoc.id = 0
+        attr.dstLoc.type = _ACL_MEM_LOCATION_TYPE_HOST
+        attr.srcLoc.id = device
+        attr.srcLoc.type = _ACL_MEM_LOCATION_TYPE_DEVICE
+        attrs = (_AclrtMemcpyBatchAttr * 1)(attr)
+        attrs_indexes = (ctypes.c_size_t * 1)(0)
+        for start in range(0, len(copy_dsts), _ACL_MEMCPY_BATCH_MAX_RANGES):
+            end = min(start + _ACL_MEMCPY_BATCH_MAX_RANGES, len(copy_dsts))
+            count = end - start
+            dsts = (ctypes.c_void_p * count)(*[ctypes.c_void_p(ptr) for ptr in copy_dsts[start:end]])
+            srcs = (ctypes.c_void_p * count)(
+                *[ctypes.c_void_p(staging_ptr + offset) for offset in copy_offsets[start:end]]
+            )
+            sizes = (ctypes.c_size_t * count)(*batch_lengths[start:end])
+            max_sizes = (ctypes.c_size_t * count)(*batch_lengths[start:end])
+            fail_index = ctypes.c_size_t(0)
+            rc = fn(
+                dsts,
+                max_sizes,
+                srcs,
+                sizes,
+                count,
+                attrs,
+                attrs_indexes,
+                1,
+                ctypes.byref(fail_index),
+            )
+            if rc != 0 or fail_index.value != ctypes.c_size_t(-1).value:
+                if not getattr(self, "_acl_memcpy_batch_warned", False):
+                    logger.warning(
+                        "HiSparse aclrtMemcpyBatch failed (rc=%s, fail_index=%s); falling back to staged bounce copy",
+                        rc,
+                        fail_index.value,
+                    )
+                    self._acl_memcpy_batch_warned = True
+                return False
+        return True
 
     def _append_host_layer_reads(
         self,
@@ -934,6 +1038,8 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                         kv_heads,
                         tuple((size, offset) for _, _, size, offset in payload_components),
                         token_major,
+                        local_base,
+                        local_stride,
                     )
         if lengths:
             local_chunks.append(as_uint64_transfer_array(local_dsts))
@@ -941,13 +1047,16 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
             length_chunks.append(as_uint64_transfer_array(lengths))
 
     @staticmethod
-    def _reorder_host_pages(pages: dict[int, _HostPageLayout]) -> None:
+    def _reorder_host_pages_scalar(pages: dict[int, _HostPageLayout]) -> None:
+        if not pages:
+            return
         # Reorder once after the READ has written all components into each page.
         # A retry must refill the page before reordering it again.
         scratch: npt.NDArray[np.uint8] = np.empty(
-            max(tokens * row_bytes for tokens, row_bytes, _, _, _ in pages.values()), dtype=np.uint8
+            max(tokens * row_bytes for tokens, row_bytes, _, _, _, _, _ in pages.values()), dtype=np.uint8
         )
-        for local_page, (tokens, row_bytes, kv_heads, components, token_major) in pages.items():
+        for local_page, layout in pages.items():
+            tokens, row_bytes, kv_heads, components, token_major, _, _ = layout
             page_bytes = tokens * row_bytes
             page = np.frombuffer((ctypes.c_uint8 * page_bytes).from_address(local_page), dtype=np.uint8)
             payload_bytes = tokens * sum(size for size, _ in components)
@@ -966,6 +1075,75 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                 rows[..., head_start:head_end] = component if token_major else component.swapaxes(0, 1)
                 cursor = end
             rows[..., payload_bytes // (tokens * kv_heads) :] = 0
+
+    @staticmethod
+    def _reorder_host_pages(pages: dict[int, _HostPageLayout]) -> None:
+        if not pages:
+            return
+        groups: dict[tuple, list[int]] = {}
+        for local_page, layout in pages.items():
+            tokens, row_bytes, kv_heads, components, token_major, local_base, local_stride = layout
+            key = (tokens, row_bytes, kv_heads, components, token_major, local_base, local_stride)
+            groups.setdefault(key, []).append(local_page)
+        for key, local_pages in groups.items():
+            tokens, row_bytes, kv_heads, components, token_major, local_base, local_stride = key
+            try:
+                page_bytes = tokens * row_bytes
+                payload_bytes = tokens * sum(size for size, _ in components)
+                if page_bytes <= 0 or local_stride < page_bytes or kv_heads <= 0:
+                    raise ValueError("invalid host page geometry")
+                if page_bytes % (tokens * kv_heads):
+                    raise ValueError("host page bytes are not divisible by token and head counts")
+                blocks: list[int] = []
+                for local_page in local_pages:
+                    delta = local_page - local_base
+                    if delta < 0 or delta % local_stride:
+                        raise ValueError("host page is not aligned to its block stride")
+                    blocks.append(delta // local_stride)
+                max_block = max(blocks)
+                span = max_block * local_stride + page_bytes
+                raw_buffer = (ctypes.c_uint8 * span).from_address(local_base)
+                pool = np.ndarray(
+                    shape=(max_block + 1, page_bytes),
+                    dtype=np.uint8,
+                    buffer=raw_buffer,
+                    strides=(local_stride, 1),
+                )
+                chunk_pages = max(1, min(_HOST_REORDER_CHUNK_PAGES, _HOST_REORDER_MAX_CHUNK_BYTES // page_bytes))
+                block_array = np.asarray(blocks, dtype=np.intp)
+                for offset in range(0, len(blocks), chunk_pages):
+                    ids = block_array[offset : offset + chunk_pages]
+                    raw = pool[ids]
+                    scratch = raw[:, :payload_bytes].copy()
+                    # READ leaves head-major components unless the remote plane is token-major.
+                    # Keep per-head component order in each row.
+                    rows = raw.reshape(len(ids), tokens, kv_heads, -1)
+                    cursor = 0
+                    for size, component_offset in components:
+                        end = cursor + tokens * size
+                        head_start = component_offset // kv_heads
+                        head_end = head_start + size // kv_heads
+                        shape = (len(ids), tokens, kv_heads, -1) if token_major else (len(ids), kv_heads, tokens, -1)
+                        component = scratch[:, cursor:end].reshape(shape)
+                        rows[..., head_start:head_end] = component if token_major else component.swapaxes(1, 2)
+                        cursor = end
+                    rows[..., payload_bytes // (tokens * kv_heads) :] = 0
+                    pool[ids] = raw
+            except (MemoryError, OverflowError, ValueError) as exc:
+                logger.debug("Falling back to scalar HiSparse host page reorder: %s", exc)
+                subset = {
+                    local_page: (
+                        tokens,
+                        row_bytes,
+                        kv_heads,
+                        components,
+                        token_major,
+                        local_base,
+                        local_stride,
+                    )
+                    for local_page in local_pages
+                }
+                _HiSparsePullThread._reorder_host_pages_scalar(subset)
 
     def _host_pull_components(
         self, spec, local_index, remote_index, bases, remote_metadata: "MooncakePPTransferMetadata"
@@ -1319,6 +1497,7 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
         self._host_bounce_tensor: torch.Tensor | None = None
         self._host_bounce_ptr = 0
         self._host_bounce_bytes = 0
+        self._host_staging_device: int | None = None
         if self._uses_sdma_host_staging():
             staging = torch.empty(
                 _HOST_STAGING_BYTES,
@@ -1328,6 +1507,7 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
             self._host_staging_tensor = staging
             self._host_staging_ptr = int(staging.data_ptr())
             self._host_staging_bytes = int(staging.numel())
+            self._host_staging_device = int(staging.device.index or 0)
             bounce = torch.empty(_HOST_STAGING_BYTES, dtype=torch.uint8, device="cpu", pin_memory=True)
             self._host_bounce_tensor = bounce
             self._host_bounce_ptr = int(bounce.data_ptr())
@@ -1502,6 +1682,7 @@ class _HiSparsePDWorker(_HiSparseDestinationCaches, _MemFabricPullWorker):
     def _build_recving_thread(self, thread_cls, ready_event, **kwargs):
         kwargs.setdefault("host_staging", (self._host_staging_ptr, self._host_staging_bytes))
         kwargs.setdefault("host_bounce", (self._host_bounce_ptr, self._host_bounce_bytes))
+        kwargs.setdefault("host_staging_device", getattr(self, "_host_staging_device", None))
         return super()._build_recving_thread(thread_cls, ready_event, **kwargs)
 
     def _create_recving_thread(self, ready_event: threading.Event) -> MooncakePullRecvingThread:
