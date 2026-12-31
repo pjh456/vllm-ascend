@@ -32,6 +32,7 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p import hisparse_pd as hisparse_pd_module
 from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
     _BlockRegion,
     _contiguous_page_ranges,
@@ -735,6 +736,54 @@ def test_pull_registers_producer_sources_and_consumer_destinations():
         worker.kv_transfer_config.is_kv_producer = True
         worker._register_transfer_buffers([10], [20])
         engine.register_buffer.assert_called_once_with([10], [20])
+
+
+def test_sdma_pull_registers_staging_buffer_instead_of_host_pool():
+    worker = _HiSparsePDWorker.__new__(_HiSparsePDWorker)
+    worker.kv_transfer_config = NS(
+        is_kv_consumer=True,
+        kv_connector_extra_config={"memfabric_transfer_protocol": "sdma"},
+    )
+    worker._host_pool_regions = {1000: 1000}
+    worker._host_staging_ptr = 5000
+    worker._host_staging_bytes = 256
+    with patch.object(transport, "global_memfabric_te") as engine:
+        worker._register_transfer_buffers([1100, 3000], [100, 400])
+        engine.register_buffer.assert_called_once_with([3000, 5000], [400, 256])
+
+
+def test_sdma_pull_stages_host_reads_in_bounded_batches():
+    thread = make_thread(thread_cls=_HiSparsePullThread)
+    thread.engine = NS()
+    thread._host_staging_ptr = 0x400000
+    thread._host_staging_bytes = 4
+    thread._host_staging_lock = threading.Lock()
+    thread._acl_memcpy = MagicMock(return_value=0)
+    transfers: list[tuple[list[int], list[int], list[int]]] = []
+
+    def fake_read(engine, session_id, local, remote, lengths):
+        assert session_id == "peer:9000"
+        transfers.append((local.tolist(), remote.tolist(), lengths.tolist()))
+        return 0
+
+    with patch.object(hisparse_pd_module, "batch_transfer_sync_read", side_effect=fake_read):
+        ranges, byte_count = thread._execute_staged_host_reads(
+            "peer:9000",
+            [np.array([1000, 2000], dtype=np.uint64)],
+            [np.array([3000, 4000], dtype=np.uint64)],
+            [np.array([6, 2], dtype=np.uint64)],
+        )
+
+    assert (ranges, byte_count) == (2, 8)
+    assert transfers == [
+        ([0x400000], [3000], [4]),
+        ([0x400000, 0x400002], [3004, 4000], [2, 2]),
+    ]
+    assert [call.args for call in thread._acl_memcpy.call_args_list] == [
+        (1000, 4, 0x400000, 4, 2),
+        (1004, 2, 0x400000, 2, 2),
+        (2000, 2, 0x400002, 2, 2),
+    ]
 
 
 def test_memfabric_layout_validation_distinguishes_p_and_d():
