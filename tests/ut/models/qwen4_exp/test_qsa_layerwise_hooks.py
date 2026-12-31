@@ -61,6 +61,8 @@ def test_mtp_binds_live_rows_only_on_a_supported_producer(monkeypatch):
     attention_config.hisparse_config = object()
     assert bind("kv_producer", tp_size=4) is None
     attention_config.hisparse_config = None
+    attn.vllm_config.additional_config = {"enable_shared_expert_dp": True}
+    assert bind("kv_producer", tp_size=4) is None
 
 
 def test_mtp_prefill_uses_live_rows_only_outside_graphs(monkeypatch):
