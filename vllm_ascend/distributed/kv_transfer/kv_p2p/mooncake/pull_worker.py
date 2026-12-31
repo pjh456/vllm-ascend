@@ -1229,6 +1229,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         src_list: list[npt.NDArray[np.uint64]],
         dst_list: list[npt.NDArray[np.uint64]],
         length_list: list[npt.NDArray[np.uint64]],
+        *,
+        staged_local_chunks: list[npt.NDArray[np.uint64]] | None = None,
+        staged_remote_chunks: list[npt.NDArray[np.uint64]] | None = None,
+        staged_length_chunks: list[npt.NDArray[np.uint64]] | None = None,
     ) -> Callable[[], None] | None:
         """Append all layers and requests belonging to one local spec."""
         spec = self.kv_cache_specs[spec_index]
@@ -1498,6 +1502,16 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
 
         return None
 
+    def _execute_staged_host_reads(
+        self,
+        session_id: str,
+        local_host_chunks: list[npt.NDArray[np.uint64]],
+        remote_p_chunks: list[npt.NDArray[np.uint64]],
+        length_chunks: list[npt.NDArray[np.uint64]],
+    ) -> tuple[int, int]:
+        """Transfer host-destination ranges through a receiver-provided staging buffer."""
+        raise RuntimeError("Mooncake receiving thread does not provide Host staging")
+
     def _execute_tp_transfer_bucket(
         self,
         remote_pp_rank: int,
@@ -1526,6 +1540,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         src_chunks: list[npt.NDArray[np.uint64]] = []
         dst_chunks: list[npt.NDArray[np.uint64]] = []
         length_chunks: list[npt.NDArray[np.uint64]] = []
+        staged_local_chunks: list[npt.NDArray[np.uint64]] = []
+        staged_remote_chunks: list[npt.NDArray[np.uint64]] = []
+        staged_length_chunks: list[npt.NDArray[np.uint64]] = []
         for spec_index, transfer_entries_by_layer in transfer_entries_by_spec.items():
             # Equal local specs can correspond to different remote sequence
             # layouts. Only share block/address caches within one such layout.
@@ -1567,6 +1584,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     src_list=src_chunks,
                     dst_list=dst_chunks,
                     length_list=length_chunks,
+                    staged_local_chunks=staged_local_chunks,
+                    staged_remote_chunks=staged_remote_chunks,
+                    staged_length_chunks=staged_length_chunks,
                 )
                 if post_read_action is not None:
                     post_read_actions.append(post_read_action)
@@ -1578,10 +1598,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             )
 
         src_addrs = concat_uint64_chunks(src_chunks)
-        if not src_addrs.size and ret == 0:
+        has_direct = bool(src_addrs.size)
+        has_staged = bool(staged_local_chunks)
+        if not has_direct and not has_staged:
             return
-        dst_addrs = concat_uint64_chunks(dst_chunks)
-        lengths = concat_uint64_chunks(length_chunks)
         tp_metadata = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
         session_id = f"{tp_metadata.local_ip}:{tp_metadata.te_rpc_port}"
         request_ids = sorted(
@@ -1593,32 +1613,47 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             }
         )
         transfer_start_time = time.perf_counter()
-        ret = batch_transfer_sync_read(self.engine, session_id, src_addrs, dst_addrs, lengths)
-        if ret < 0:
-            if self.vllm_config.parallel_config.enable_fault_tolerance and metadata_snapshot is not None:
-                invalidate_cached_metadata(
-                    self.remote_metadata,
-                    metadata_snapshot.engine_id,
-                    metadata_snapshot,
-                    self.remote_metadata_lock,
+        total_ranges = 0
+        total_bytes = 0
+        if has_direct:
+            dst_addrs = concat_uint64_chunks(dst_chunks)
+            lengths = concat_uint64_chunks(length_chunks)
+            ret = batch_transfer_sync_read(self.engine, session_id, src_addrs, dst_addrs, lengths)
+            if ret < 0:
+                if self.vllm_config.parallel_config.enable_fault_tolerance and metadata_snapshot is not None:
+                    invalidate_cached_metadata(
+                        self.remote_metadata,
+                        metadata_snapshot.engine_id,
+                        metadata_snapshot,
+                        self.remote_metadata_lock,
+                    )
+                raise RuntimeError(
+                    "Mooncake KV transfer failed for remote "
+                    f"PP/PCP/TP rank {remote_pp_rank}/{remote_pcp_rank}/{remote_tp_rank}, ret={ret}"
                 )
-            raise RuntimeError(
-                "Mooncake KV transfer failed for remote "
-                f"PP/PCP/TP rank {remote_pp_rank}/{remote_pcp_rank}/{remote_tp_rank}, ret={ret}"
+            total_ranges += int(lengths.size)
+            total_bytes += int(lengths.sum())
+        if has_staged:
+            staged_ranges, staged_bytes = self._execute_staged_host_reads(
+                session_id,
+                staged_local_chunks,
+                staged_remote_chunks,
+                staged_length_chunks,
             )
+            total_ranges += staged_ranges
+            total_bytes += staged_bytes
         for action in post_read_actions:
             action()
         transfer_duration = time.perf_counter() - transfer_start_time
-        transferred_bytes = int(lengths.sum())
         with self.transfer_stats_lock:
-            self.transfer_stats.record_transfer(transfer_duration, transferred_bytes)
+            self.transfer_stats.record_transfer(transfer_duration, total_bytes)
         logger.info(
             "KV cache transfer for requests %s took %.2f ms (%d ranges, %d bytes). "
             "local_ip %s local_device_id %s remote_session_id %s",
             request_ids,
             transfer_duration * 1000,
-            int(lengths.size),
-            transferred_bytes,
+            total_ranges,
+            total_bytes,
             self.local_metadata.local_ip,
             self.tp_rank,
             session_id,

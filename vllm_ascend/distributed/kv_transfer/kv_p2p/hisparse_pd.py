@@ -15,6 +15,7 @@ import numpy.typing as npt
 import torch
 from typing_extensions import override
 from vllm.config import ModelConfig, VllmConfig
+from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, MambaManager, SlidingWindowManager
 from vllm.v1.hisparse.binding import _largest_exact_kernel_block_size
@@ -55,7 +56,13 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
     get_spec_dcp_rank,
 )
-from vllm_ascend.distributed.kv_transfer.utils.utils import as_uint64_transfer_array
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
+    batch_transfer_sync_read,
+)
+from vllm_ascend.distributed.kv_transfer.utils.utils import (
+    as_uint64_transfer_array,
+    concat_uint64_chunks,
+)
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.hisparse.utils import is_pooled_hisparse_indexer
 from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat, qsa_c8_key_scale_bytes, qsa_c8_row_width
@@ -83,6 +90,10 @@ class _MLAComponent(NamedTuple):
 
 
 _HostPageLayout = tuple[int, int, int, tuple[tuple[int, int], ...], bool]
+
+# A bounded device staging window works around SDMA's lack of Host DRAM MR support.
+_HOST_STAGING_BYTES = 64 * 1024 * 1024
+_ACL_MEMCPY_DEVICE_TO_HOST = 2
 
 
 @dataclass(frozen=True)
@@ -492,10 +503,20 @@ def _is_packed_c8_window(group: KVCacheGroup) -> bool:
 
 
 class _HiSparsePullThread(MooncakePullRecvingThread):
-    def __init__(self, *, qsa: bool = False, qsa_c8_layers: dict[int, _QSAC8Layer] | None = None, **kwargs) -> None:
+    def __init__(
+        self,
+        *,
+        qsa: bool = False,
+        qsa_c8_layers: dict[int, _QSAC8Layer] | None = None,
+        host_staging: tuple[int, int] | None = None,
+        **kwargs,
+    ) -> None:
         super().__init__(**kwargs)
         self._qsa = qsa
         self._qsa_c8_layers = qsa_c8_layers or {}
+        self._host_staging_ptr, self._host_staging_bytes = host_staging or (0, 0)
+        self._host_staging_lock = threading.Lock()
+        self._acl_memcpy = None
 
     def _get_layer_remote_tp_rank_groups(
         self,
@@ -590,6 +611,10 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         src_list: list[npt.NDArray[np.uint64]],
         dst_list: list[npt.NDArray[np.uint64]],
         length_list: list[npt.NDArray[np.uint64]],
+        *,
+        staged_local_chunks: list[npt.NDArray[np.uint64]] | None = None,
+        staged_remote_chunks: list[npt.NDArray[np.uint64]] | None = None,
+        staged_length_chunks: list[npt.NDArray[np.uint64]] | None = None,
     ) -> Callable[[], None] | None:
         qsa = getattr(self, "_qsa", False)
         qsa_c8_layers = getattr(self, "_qsa_c8_layers", {})
@@ -673,6 +698,15 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
             return None
 
         pages_to_reorder: dict[int, _HostPageLayout] = {}
+        staging_active = getattr(self, "_host_staging_bytes", 0) > 0
+        if staging_active and (
+            staged_local_chunks is None or staged_remote_chunks is None or staged_length_chunks is None
+        ):
+            raise RuntimeError("HiSparse SDMA host staging buffers were not provided to the pull thread")
+        local_chunks = staged_local_chunks if staging_active else src_list
+        remote_chunks = staged_remote_chunks if staging_active else dst_list
+        length_chunks = staged_length_chunks if staging_active else length_list
+        assert local_chunks is not None and remote_chunks is not None and length_chunks is not None
         for (local_index, remote_index), entries in host_layers.items():
             self._append_host_layer_reads(
                 spec,
@@ -681,12 +715,94 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                 peer.kv_caches_base_addr[remote_index],
                 remote_metadata,
                 entries,
-                local_chunks=src_list,
-                remote_chunks=dst_list,
-                length_chunks=length_list,
+                local_chunks=local_chunks,
+                remote_chunks=remote_chunks,
+                length_chunks=length_chunks,
                 pages_to_reorder=pages_to_reorder,
             )
         return partial(self._reorder_host_pages, pages_to_reorder) if pages_to_reorder else None
+
+    @override
+    def _execute_staged_host_reads(
+        self,
+        session_id: str,
+        local_host_chunks: list[npt.NDArray[np.uint64]],
+        remote_p_chunks: list[npt.NDArray[np.uint64]],
+        length_chunks: list[npt.NDArray[np.uint64]],
+    ) -> tuple[int, int]:
+        """Read Host-layer pages through a bounded device staging buffer via SDMA."""
+        local_host = concat_uint64_chunks(local_host_chunks)
+        remote_p = concat_uint64_chunks(remote_p_chunks)
+        lengths = concat_uint64_chunks(length_chunks)
+        if not lengths.size:
+            return 0, 0
+        if local_host.size != lengths.size or remote_p.size != lengths.size:
+            raise RuntimeError(
+                "HiSparse staged host chunks disagree: "
+                f"local={local_host.size}, remote={remote_p.size}, lengths={lengths.size}"
+            )
+        with self._host_staging_lock:
+            if self._acl_memcpy is None:
+                lib = ctypes.CDLL("libascendcl.so")
+                lib.aclrtMemcpy.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                    ctypes.c_int,
+                ]
+                lib.aclrtMemcpy.restype = ctypes.c_int
+                self._acl_memcpy = lib.aclrtMemcpy
+            staging_ptr = self._host_staging_ptr
+            staging_bytes = self._host_staging_bytes
+            index = 0
+            offset_in_chunk = 0
+            while index < lengths.size:
+                local_staging: list[int] = []
+                peer_remote: list[int] = []
+                batch_lengths: list[int] = []
+                copy_dsts: list[int] = []
+                copy_offsets: list[int] = []
+                used = 0
+                while index < lengths.size and used < staging_bytes:
+                    chunk_length = int(lengths[index])
+                    if chunk_length <= 0:
+                        index += 1
+                        offset_in_chunk = 0
+                        continue
+                    piece = min(chunk_length - offset_in_chunk, staging_bytes - used)
+                    local_staging.append(staging_ptr + used)
+                    peer_remote.append(int(remote_p[index]) + offset_in_chunk)
+                    batch_lengths.append(piece)
+                    copy_dsts.append(int(local_host[index]) + offset_in_chunk)
+                    copy_offsets.append(used)
+                    used += piece
+                    offset_in_chunk += piece
+                    if offset_in_chunk >= chunk_length:
+                        index += 1
+                        offset_in_chunk = 0
+                if not local_staging:
+                    continue
+                ret = batch_transfer_sync_read(
+                    self.engine,
+                    session_id,
+                    as_uint64_transfer_array(local_staging),
+                    as_uint64_transfer_array(peer_remote),
+                    as_uint64_transfer_array(batch_lengths),
+                )
+                if ret != 0:
+                    raise RuntimeError(f"HiSparse staged host read failed with ret={ret} for session {session_id}")
+                for dst_ptr, src_offset, copy_length in zip(copy_dsts, copy_offsets, batch_lengths, strict=True):
+                    rc = self._acl_memcpy(
+                        dst_ptr,
+                        copy_length,
+                        staging_ptr + src_offset,
+                        copy_length,
+                        _ACL_MEMCPY_DEVICE_TO_HOST,
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"HiSparse staged host copy failed with rc={rc} for session {session_id}")
+        return int(lengths.size), int(lengths.sum())
 
     def _append_host_layer_reads(
         self,
@@ -1082,6 +1198,7 @@ def _mla_components(
 
 class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
     _cache_kind: _HiSparseCacheKind = _HiSparseCacheKind.SFA
+    _stage_sdma_host_transfers = False
 
     @staticmethod
     def _get_transfer_block_layout(
@@ -1115,16 +1232,32 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
     def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
         # URMA is communication-based: both P sources and D Host/Indexer destinations need MRs.
         regions: dict[int, int] = {}
+        staged = getattr(self, "_host_staging_bytes", 0) > 0
         for ptr, length in zip(ptrs, lengths, strict=True):
+            host_region = False
             for base, size in getattr(self, "_host_pool_regions", {}).items():
                 if base <= ptr < base + size:
                     if ptr + length > base + size:
                         raise ValueError("HiSparse transfer region exceeds its Host pool")
+                    host_region = True
                     # Register the owner once instead of overlapping per-layer Source views.
-                    ptr, length = base, size
+                    if not staged:
+                        ptr, length = base, size
                     break
+            if host_region and staged:
+                continue
             regions[ptr] = max(regions.get(ptr, 0), length)
+        if staged:
+            staging_ptr = self._host_staging_ptr
+            regions[staging_ptr] = max(regions.get(staging_ptr, 0), self._host_staging_bytes)
         super()._register_transfer_buffers(list(regions), list(regions.values()))
+
+    def _uses_sdma_host_staging(self) -> bool:
+        if not self._stage_sdma_host_transfers or not self.kv_transfer_config.is_kv_consumer:
+            return False
+        extra = getattr(self.kv_transfer_config, "kv_connector_extra_config", None) or {}
+        protocol = (extra.get("memfabric_transfer_protocol") or "device_urma").strip().lower()
+        return protocol == "sdma"
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor | list[torch.Tensor]]) -> None:
         config = self.kv_cache_config
@@ -1139,6 +1272,23 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
             for name in group.layer_names
         }
         caches = {name: cache for name, cache in kv_caches.items() if name not in excluded_layers}
+        self._host_staging_tensor: torch.Tensor | None = None
+        self._host_staging_ptr = 0
+        self._host_staging_bytes = 0
+        if self._uses_sdma_host_staging():
+            staging = torch.empty(
+                _HOST_STAGING_BYTES,
+                dtype=torch.uint8,
+                device=torch.device("npu", torch.npu.current_device()),
+            )
+            self._host_staging_tensor = staging
+            self._host_staging_ptr = int(staging.data_ptr())
+            self._host_staging_bytes = int(staging.numel())
+            logger.info(
+                "HiSparse PD SDMA host staging enabled: %d bytes at %#x",
+                self._host_staging_bytes,
+                self._host_staging_ptr,
+            )
         if self.kv_transfer_config.is_kv_consumer:
             self._prepare_destination_caches(caches, transfer_group_ids)
 
@@ -1285,6 +1435,7 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
 
 class _HiSparsePDWorker(_HiSparseDestinationCaches, _MemFabricPullWorker):
     receiving_thread_cls = _HiSparsePullThread
+    _stage_sdma_host_transfers = True
 
     def __init__(
         self,
@@ -1298,6 +1449,10 @@ class _HiSparsePDWorker(_HiSparseDestinationCaches, _MemFabricPullWorker):
         if self._cache_kind is _HiSparseCacheKind.QSA:
             self.receiving_thread_cls = _QSAHiSparsePullThread
         super().__init__(vllm_config, engine_id, kv_cache_config)
+
+    def _build_recving_thread(self, thread_cls, ready_event, **kwargs):
+        kwargs.setdefault("host_staging", (self._host_staging_ptr, self._host_staging_bytes))
+        return super()._build_recving_thread(thread_cls, ready_event, **kwargs)
 
     def _create_recving_thread(self, ready_event: threading.Event) -> MooncakePullRecvingThread:
         self._set_host_handshake_layout()
