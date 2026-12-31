@@ -629,7 +629,7 @@ def run_qsa_hisparse(
             sub_plan, sub_table = _build_sparse_prefill_staging_plan(
                 plan, req_start, req_end, compact_chunk, req_chunk, pos_chunk, len_chunk
             )
-            staged = cache.runtime.gather_prefill_cache(host, sub_plan, resident_cache=resident_cache)
+            staged = cache.runtime.gather_prefill_cache(host, sub_plan, device_cache=resident_cache)
             if c8:
                 attend_staged_qsa_c8(
                     layer,
