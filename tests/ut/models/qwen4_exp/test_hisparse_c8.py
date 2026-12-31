@@ -533,6 +533,28 @@ def test_hisparse_metadata_builder_exposes_prepare_step_metadata():
     )
 
 
+def test_prefill_gpu_sources_uses_plan_first_request():
+    from vllm.v1.hisparse.runtime import HiSparseCacheHandle
+
+    calls = []
+    plan = SimpleNamespace(
+        first_request=2,
+        ensure_gpu_sources=lambda *args: calls.append(args),
+    )
+    block_table = torch.zeros((1, 1), dtype=torch.int32)
+    state_indices = torch.tensor([10, 11, 12], dtype=torch.int32)
+    handle = SimpleNamespace(
+        view=SimpleNamespace(block_size=128),
+        block_table=block_table,
+        runtime=SimpleNamespace(request_state_indices=state_indices),
+    )
+    HiSparseCacheHandle.ensure_prefill_gpu_sources(handle, plan)
+    assert len(calls) == 1
+    assert calls[0][0] is block_table
+    assert calls[0][1].tolist() == [12]
+    assert calls[0][2] == 128
+
+
 def test_sparse_pruned_chunked_prefill_staging_bounds_blocks_and_preserves_kv(monkeypatch):
     from vllm.v1.hisparse.runtime import HiSparsePrefillStagingPlan
 
@@ -624,7 +646,12 @@ def test_sparse_pruned_chunked_prefill_staging_bounds_blocks_and_preserves_kv(mo
     cache = Mock()
     cache.view = SimpleNamespace(cache=resident_kv, block_size=block_size)
     cache.block_table = torch.zeros((3, 1), dtype=torch.int32)
-    cache.ensure_prefill_gpu_sources = Mock()
+    gpu_source_plans = []
+
+    def ensure_prefill_gpu_sources(plan):
+        gpu_source_plans.append(plan)
+
+    cache.ensure_prefill_gpu_sources = ensure_prefill_gpu_sources
     cache.write_target.return_value = resident_kv, torch.empty(0, dtype=torch.int64), 0
     cache.runtime = SimpleNamespace(host_cache=host_kv.view(-1, 16), gather_prefill_cache=Mock(side_effect=fake_gather))
     group = Mock()
@@ -662,7 +689,7 @@ def test_sparse_pruned_chunked_prefill_staging_bounds_blocks_and_preserves_kv(mo
     output = torch.zeros_like(query)
     hisparse.run_qsa_hisparse(layer, metadata, indexer_meta, selected, query, query, query, output)
 
-    cache.ensure_prefill_gpu_sources.assert_called_once_with(plan, 0)
+    assert gpu_source_plans == [plan]
     assert len(bf16_calls) == 2
     # Chunk 0 (req 0): null(0) + col 4 (block 5, GPU) + col 10 (block 11) + col 199 (block 200) = 4 blocks!
     assert bf16_calls[0][0] == 2
