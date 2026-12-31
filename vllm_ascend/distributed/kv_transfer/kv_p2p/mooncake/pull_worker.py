@@ -1128,12 +1128,8 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     # Those cached blocks stay at the front of the full block
                     # table; local_group_block_ids holds only the newly
                     # allocated tail that the external transfer must fill.
-                    full_kernel_block_ids = self._expand_block_ids(
-                        local_full_group_block_ids, local_block_size_scale
-                    )
-                    retained_prefix_pages = max(
-                        len(full_kernel_block_ids) - len(local_kernel_block_ids), 0
-                    )
+                    full_kernel_block_ids = self._expand_block_ids(local_full_group_block_ids, local_block_size_scale)
+                    retained_prefix_pages = max(len(full_kernel_block_ids) - len(local_kernel_block_ids), 0)
                     remote_start_block_idx = max(remote_start_block_idx, retained_prefix_pages)
                 remote_kernel_block_ids = remote_kernel_block_ids[remote_start_block_idx:]
         elif isinstance(params, MambaManager.Params):

@@ -40,6 +40,7 @@ from vllm_ascend.worker.v2.model_states.mamba_hybrid import (
     AscendMambaHybridModelState,
 )
 
+
 class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     """Qwen4Exp state with Ascend attention metadata construction.
 

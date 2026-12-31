@@ -68,7 +68,12 @@ if TYPE_CHECKING:
     from vllm.config import ParallelGroup
 
 if not vllm_version_is("0.36.0"):
-    from vllm.distributed import get_tp_group_override
+    try:
+        from vllm.distributed import get_tp_group_override
+    except ImportError:
+        # Older pinned vLLM main builds predate the per-linear TP override.
+        def get_tp_group_override(parallel_group):
+            return None
 
 
 def unquantized_gemm(
