@@ -503,7 +503,10 @@ def test_qsa_pull_requires_all_uncached_pages(host, cached, local, expected, ind
     buckets = thread.executor.submit.call_args.args[-1]
     assert buckets[0][(0, 0)] == [("req", *expected)]
 
-    for truncated in (replace(req, remote_block_ids=([20],)), replace(req, local_block_ids=([],))):
+    for truncated in (
+        replace(req, remote_block_ids=([20],)),
+        replace(req, local_block_ids=([],), local_full_block_ids=([],)),
+    ):
         futures, error = thread._submit_transfer_group(meta.engine_id, meta, {"req": truncated})
         assert not futures and isinstance(error, ValueError) and "do not cover" in str(error)
     thread.executor.submit.assert_called_once()
