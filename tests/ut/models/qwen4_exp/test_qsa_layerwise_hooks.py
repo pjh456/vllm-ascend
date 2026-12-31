@@ -21,10 +21,23 @@ def test_mtp_binds_live_rows_only_on_a_supported_producer(monkeypatch):
     parallel = SimpleNamespace(
         tensor_parallel_size=1, data_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1
     )
-    attn.vllm_config = SimpleNamespace(parallel_config=parallel, attention_config=SimpleNamespace(hisparse_config=None))
+    attention_config = SimpleNamespace(hisparse_config=None)
+    attn.vllm_config = SimpleNamespace(parallel_config=parallel, attention_config=attention_config)
     rows = torch.arange(3)
 
-    def bind(role, layer_type="indexed_attention", sp=False):
+    def bind(
+        role,
+        layer_type="indexed_attention",
+        sp=False,
+        tp_size=1,
+        dp_size=1,
+        pcp_size=1,
+        dcp_size=1,
+    ):
+        parallel.tensor_parallel_size = tp_size
+        parallel.data_parallel_size = dp_size
+        parallel.prefill_context_parallel_size = pcp_size
+        parallel.decode_context_parallel_size = dcp_size
         attn.vllm_config.kv_transfer_config = SimpleNamespace(kv_role=role) if role else None
         layer = SimpleNamespace(self_attn=attn, layer_type=layer_type, ple=None, use_sequence_parallel=sp)
         model = SimpleNamespace(num_mtp_layers=1, use_hc_sequence_parallel=sp, layers=[layer], _prefill_rows=None)
@@ -33,16 +46,21 @@ def test_mtp_binds_live_rows_only_on_a_supported_producer(monkeypatch):
 
     for layer_type in ("indexed_attention", "qwen_sparse_attention"):
         assert bind("kv_producer", layer_type) is rows
-    with monkeypatch.context() as patch:
-        patch.setattr(parallel, "tensor_parallel_size", 2)
-        assert bind("kv_producer", sp=True) is rows
-        assert bind("kv_consumer", sp=True) is None
+    for tp_size in (1, 2, 4):
+        assert bind("kv_producer", tp_size=tp_size) is rows
+        assert bind("kv_producer", sp=True, tp_size=tp_size) is rows
+    assert bind("kv_producer", tp_size=8) is None
+    assert bind("kv_producer", tp_size=16) is None
     for role in (None, "kv_consumer", "kv_both"):
         assert bind(role) is None
-    for attr in vars(parallel):
-        with monkeypatch.context() as patch:
-            patch.setattr(parallel, attr, 4 if attr == "tensor_parallel_size" else 2)
-            assert bind("kv_producer") is None, attr
+    for parallel_kwargs in ({"dp_size": 2}, {"pcp_size": 2}, {"dcp_size": 2}):
+        assert bind("kv_producer", tp_size=4, **parallel_kwargs) is None, parallel_kwargs
+    attn.hisparse_cache = object()
+    assert bind("kv_producer", tp_size=4) is None
+    attn.hisparse_cache = None
+    attention_config.hisparse_config = object()
+    assert bind("kv_producer", tp_size=4) is None
+    attention_config.hisparse_config = None
 
 
 def test_mtp_prefill_uses_live_rows_only_outside_graphs(monkeypatch):
@@ -142,38 +160,45 @@ def test_mtp_prefill_writes_full_cache_and_selects_request_tails(monkeypatch):
     assert side.query_start_loc.tolist() == [0, 2, 5] and main.num_actual_tokens == 5
 
 
-@pytest.mark.parametrize("rank", [None, 0, 1])
-def test_mtp_prefill_selects_residual_and_injection_before_moe(monkeypatch, rank):
-    x = torch.arange(10, dtype=torch.float32).reshape(5, 2)
-    rows = torch.tensor([0, 2, 4])
+def _assert_mtp_prefill_rows_sp(monkeypatch, tp_size, rank, *, total_rows, rows):
+    x = torch.arange(2 * total_rows, dtype=torch.float32).reshape(total_rows, 2)
     tails = x[rows]
     sp = rank is not None
 
-    def shard(t):
+    def shard(tensor):
         if not sp:
-            return t
-        padded = torch.nn.functional.pad(t, (0, 0, 0, len(t) % 2))
-        return padded.chunk(2)[rank]
+            return tensor
+        pad_rows = (-tensor.shape[0]) % tp_size
+        if pad_rows:
+            tensor = torch.nn.functional.pad(tensor, (0, 0, 0, pad_rows))
+        chunk = tensor.shape[0] // tp_size
+        return tensor[rank * chunk : (rank + 1) * chunk]
 
     if sp:
-        # Each TP rank contributes half the attention output. The final gather
-        # includes one padded row for this odd number of requests.
+        # Each TP rank contributes 1/tp of the attention output. The final gather
+        # includes padding rows in request order for uneven request counts.
         packed = torch.cat((4 * tails + 11, tails[:, :1] + 1), dim=-1)
         gathered = iter((x, x + 1, packed))
 
         def gather(local):
             full = next(gathered)
-            valid = min(len(local), len(full) - rank * len(local))
-            torch.testing.assert_close(local[:valid], shard(full)[:valid])
-            return torch.nn.functional.pad(full, (0, 0, 0, len(full) % 2))
+            pad_rows = (-full.shape[0]) % tp_size
+            padded_full = torch.nn.functional.pad(full, (0, 0, 0, pad_rows))
+            chunk = padded_full.shape[0] // tp_size
+            expected = padded_full[rank * chunk : (rank + 1) * chunk]
+            assert local.shape == expected.shape
+            real_rows = min(full.shape[0] - rank * chunk, chunk)
+            if real_rows > 0:
+                torch.testing.assert_close(local[:real_rows], expected[:real_rows])
+            return padded_full
 
         monkeypatch.setattr(mtp, "sp_shard", shard)
-        monkeypatch.setattr(mtp, "sp_reduce_scatter", lambda t: shard(t * 2))
+        monkeypatch.setattr(mtp, "sp_reduce_scatter", lambda tensor: shard(tensor * tp_size))
         monkeypatch.setattr(mtp, "sp_all_gather", gather)
 
     layer = SimpleNamespace(
         attn_hyper_connection=SimpleNamespace(mix=lambda h: (h, h, h + 1)),
-        self_attn=SimpleNamespace(forward_mtp_prefill=lambda pos, h, r: h[r] / 2 if sp else h[r]),
+        self_attn=SimpleNamespace(forward_mtp_prefill=lambda pos, h, r: h[r] / tp_size if sp else h[r]),
         mlp_hyper_connection=SimpleNamespace(combine_and_mix=lambda h, a, i: (h, h + a + i, i)),
         mlp=Mock(side_effect=lambda inputs, **kwargs: inputs + 10),
     )
@@ -183,12 +208,51 @@ def test_mtp_prefill_selects_residual_and_injection_before_moe(monkeypatch, rank
         use_hc_sequence_parallel=sp,
         hyper_connection_mixer=SimpleNamespace(combine_and_mix=lambda h, b, i: (h + b, i[:, :1], None)),
     )
-    sample, multi = mtp.AscendQwen4ExpMultiTokenPredictor._forward_prefill_rows(model, x, torch.arange(5), rows)
+    sample, multi = mtp.AscendQwen4ExpMultiTokenPredictor._forward_prefill_rows(
+        model, x, torch.arange(total_rows), rows
+    )
     assert layer.mlp.call_args.kwargs.get("already_sequence_parallel", False) is sp
     torch.testing.assert_close(layer.mlp.call_args.args[0], shard(3 * tails + 1))
     torch.testing.assert_close(sample[rows], x[rows, :1] + 1)
     torch.testing.assert_close(multi[rows], 4 * x[rows] + 11)
-    assert not sample[[1, 3]].any() and not multi[[1, 3]].any()
+    unselected = torch.ones(total_rows, dtype=torch.bool)
+    unselected[rows] = False
+    assert not sample[unselected].any() and not multi[unselected].any()
+
+
+@pytest.mark.parametrize(
+    ("tp_size", "rank"),
+    [(1, None), (2, 0), (2, 1), (4, 0), (4, 1), (4, 2), (4, 3)],
+)
+def test_mtp_prefill_selects_residual_and_injection_before_moe(monkeypatch, tp_size, rank):
+    _assert_mtp_prefill_rows_sp(
+        monkeypatch,
+        tp_size,
+        rank,
+        total_rows=5,
+        rows=torch.tensor([0, 2, 4]),
+    )
+
+
+@pytest.mark.parametrize("rank", [0, 1, 2, 3])
+@pytest.mark.parametrize(
+    "row_indices",
+    [
+        [6],
+        [1, 6],
+        [0, 3, 6],
+        [0, 1, 3, 5, 6],
+        [0, 1, 2, 3, 4, 5, 6],
+    ],
+)
+def test_mtp_prefill_tp4_sp_pads_uneven_request_counts(monkeypatch, rank, row_indices):
+    _assert_mtp_prefill_rows_sp(
+        monkeypatch,
+        4,
+        rank,
+        total_rows=7,
+        rows=torch.tensor(row_indices),
+    )
 
 
 @pytest.mark.parametrize("fused", [False, True])
