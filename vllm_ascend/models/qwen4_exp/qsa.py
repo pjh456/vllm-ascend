@@ -3323,7 +3323,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             and self.is_mtp_qsa
             and self.hisparse_cache is None
             and self.vllm_config.attention_config.hisparse_config is None
-            and parallel.tensor_parallel_size in (1, 2)
+            and parallel.tensor_parallel_size in (1, 2, 4)
             and parallel.data_parallel_size == 1
             and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
             and layer_kv_format(self) in (QSAKVCacheFormat.INT8_C8, QSAKVCacheFormat.BF16)
