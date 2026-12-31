@@ -464,7 +464,8 @@ def test_pure_pcp_returns_local_rows_with_padding(pcp_rank, replicated, graph_mo
 
     scatter = not replicated and graph_mode == CUDAGraphMode.NONE
 
-    def prepare(qkvz, ba, width, heads, dim, *, core_attn_out, restore_idx):
+    def prepare(qkvz, ba, width, heads, dim, *, core_attn_out, restore_idx, zero_from_token=0):
+        assert zero_from_token == 0
         assert restore_idx is metadata.pcp_restore_idx
         assert (width, heads, dim) == (6, 1, 2)
         ordered = qkvz.index_select(0, restore_idx)
