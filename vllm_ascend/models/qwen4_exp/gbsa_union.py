@@ -6,11 +6,13 @@ Union construction stays on the device, including the exact per-query mask.
 """
 
 from dataclasses import dataclass
+from functools import cache
 from types import ModuleType
 from typing import Any
 
 import torch
 import torch_npu
+from vllm.logger import logger
 
 from vllm_ascend.ops.gbsa import GBSAQuantMode
 from vllm_ascend.ops.triton.qwen4_exp.broadcast_union_inputs import broadcast_union_inputs
@@ -22,6 +24,48 @@ from .gbsa import resolve_qsa_kv_layout
 UNION_SIZE = 8
 BLOCK_Y = 4
 GBSA_PAGE_SIZE = 128
+
+
+@cache
+def int8_union_gbsa_metadata_supported() -> bool:
+    """Probe whether the installed CANN metadata op accepts INT8 Union blocks."""
+    if not torch.npu.is_available():
+        return True
+    try:
+        device = torch.device("npu", torch.npu.current_device())
+        indices = torch.zeros((1, 1, 4), dtype=torch.int32, device=device)
+        counts = torch.ones((1, 1), dtype=torch.int32, device=device)
+        cu_q = torch.tensor([0, 1], dtype=torch.int64, device=device)
+        seq_lens = torch.tensor([4], dtype=torch.int32, device=device)
+        from vllm_ascend.ops.gbsa import generic_block_sparse_attention_metadata
+
+        generic_block_sparse_attention_metadata(
+            indices,
+            counts,
+            1,
+            1,
+            256,
+            [UNION_SIZE, BLOCK_Y],
+            cu_seqlens_q=cu_q,
+            seqused_kv=seq_lens,
+            layout_q="TND",
+            layout_kv="PA_BNBD",
+            layout_sparse_pattern=4,
+            mask_mode=3,
+            quant_mode=GBSAQuantMode.INT8_QK_DYNAMIC_V_STATIC,
+            softmax_precision=0,
+            residual_block_mode=0,
+            is_consistent_topk=False,
+            max_seqlen_q=1,
+            max_seqlen_kv=128,
+        )
+        return True
+    except Exception as exc:
+        logger.warning_once(
+            "QSA INT8 C8 Union GBSA metadata unavailable; falling back to legacy C8 prefill: %s",
+            exc,
+        )
+        return False
 
 
 @dataclass(frozen=True)

@@ -144,7 +144,7 @@ from .gbsa import (
     qsa_int8_c8_attention,
     resolve_qsa_kv_layout,
 )
-from .gbsa_union import UnionScales
+from .gbsa_union import UnionScales, int8_union_gbsa_metadata_supported
 from .hisparse_indexer import QSA_INDEXER_PAGE_TOKENS
 from .lightning_indexer import (
     INDEXER_MXFP4_PACKET_BYTES,
@@ -1655,6 +1655,8 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         # Quantized formats use packed GBSA on the consumer, including prompt
         # tails and local recomputes. Only a dedicated producer uses Union.
         if not self.uses_quantized_cache():
+            return False
+        if isinstance(self.kv_cache_spec, QSAInt8C8Spec) and not int8_union_gbsa_metadata_supported():
             return False
         transfer = getattr(self.vllm_config, "kv_transfer_config", None)
         return transfer is not None and transfer.is_kv_producer and not transfer.is_kv_consumer
