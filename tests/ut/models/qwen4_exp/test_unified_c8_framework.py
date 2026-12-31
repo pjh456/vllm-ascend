@@ -44,9 +44,7 @@ def test_int8_producer_falls_back_to_legacy_prefill_without_union_metadata(monke
     layer = SimpleNamespace(
         kv_cache_spec=Mock(spec=QSAInt8C8Spec),
         uses_quantized_cache=lambda: True,
-        vllm_config=SimpleNamespace(
-            kv_transfer_config=SimpleNamespace(is_kv_producer=True, is_kv_consumer=False)
-        ),
+        vllm_config=SimpleNamespace(kv_transfer_config=SimpleNamespace(is_kv_producer=True, is_kv_consumer=False)),
     )
     monkeypatch.setattr(qsa, "int8_union_gbsa_metadata_supported", lambda: True)
     assert qsa.AscendQSAMetadataBuilder.uses_prefill_union(layer)

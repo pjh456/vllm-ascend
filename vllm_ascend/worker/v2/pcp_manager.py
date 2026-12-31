@@ -392,32 +392,7 @@ class AscendPCPManager(PCPManager):
         segments, counts = super()._build_batch_layout(
             num_scheduled_tokens, num_computed_tokens, is_prefilling, query_start_loc_np, padded_num_tokens
         )
-        if vllm_version_is("0.36.0"):
-            self._segments_by_rank = segments
-        else:
-            # Main returns request-relative QuerySegments. Keep their exact order
-            # for upstream partition_batch, and expose absolute slices only to Ascend.
-            # Some diverged vllm builds report a non-0.36.0 version yet still
-            # return 0.36-style RankSegment rows; detect by attribute, not version.
-            sample = next((s for rank_segments in segments for s in rank_segments), None)
-            if sample is not None and not hasattr(sample, "request_index"):
-                self._segments_by_rank = segments
-            else:
-                from vllm.v1.worker.gpu.pcp_manager import RankSegment
-
-                self._segments_by_rank = []
-                for rank_segments in segments:
-                    local_start = 0
-                    rows = []
-                    for segment in rank_segments:
-                        req = segment.request_index
-                        start = int(query_start_loc_np[req]) + segment.offset
-                        length = segment.length
-                        rows.append(
-                            RankSegment(req, slice(start, start + length), slice(local_start, local_start + length))
-                        )
-                        local_start += length
-                    self._segments_by_rank.append(rows)
+        self._segments_by_rank = segments
         # Upstream counts include replicated rows but exclude rank padding.
         self._num_assigned_tokens = sum(counts)
         return segments, counts

@@ -532,6 +532,9 @@ class AscendTextGatedResidual(GatedResidual):
                 bool(self.use_combine),
             )
             return combined, mixed, (inj if self.use_combine else None)
+        if getattr(self, "input_mix_weight_up", None) is None:
+            hidden_states = self.combine(hidden_states, prev_block_output, prev_injection)
+            return self.mix(hidden_states)
         inputs = (hidden_states, prev_block_output, prev_injection)
         if not self._can_mix_textgr_nz(hidden_states):
             outputs = try_hc_combine_mix(

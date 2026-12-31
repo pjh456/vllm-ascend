@@ -53,7 +53,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config impor
     infer_tp_mismatch_info,
     uses_hybrid_kv_cache,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import (
+    AscendStoreCoordinator,
+    ExternalCachedBlockPool,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import (
     HiSparseTransferLayout,
     build_pool_key_namespace,
@@ -80,7 +83,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import (
     iter_present_lookup_candidates,
-    lookup_partial_hashes,
     resolve_tail_key_boundaries,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
@@ -94,6 +96,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metrics import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     KeyMetadata,
+    block_hash_to_bytes,
+    block_hash_to_str,
     get_block_hashes,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database import (
@@ -1378,7 +1382,9 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                         variant_counts.append(len(variants))
                 if not keys:
                     return StoreLookupResult(0)
-                present = {candidates[index] for index in iter_present_lookup_candidates(self.m_store, keys, variant_counts)}
+                present = {
+                    candidates[index] for index in iter_present_lookup_candidates(self.m_store, keys, variant_counts)
+                }
             pool = ExternalCachedBlockPool(
                 self.hash_block_size, present, num_hash_lookahead_tokens=coordinator.num_hash_lookahead_tokens
             )

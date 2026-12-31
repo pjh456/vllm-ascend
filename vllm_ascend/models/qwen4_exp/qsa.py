@@ -43,6 +43,7 @@ from vllm.model_executor.parameter import BlockQuantScaleParameter
 from vllm.models.qwen4_exp.amd import model as _upstream_model  # noqa: F401
 from vllm.models.qwen4_exp.amd import qsa as upstream_qsa
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import (
     LayerNameType,
@@ -1550,6 +1551,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
 
 _qsa_full_graph_replay = ContextVar("qsa_full_graph_replay", default=False)
 _qsa_use_triton_indexer = ContextVar("qsa_use_triton_indexer", default=True)
+_qsa_use_triton_indexer_explicit = ContextVar("qsa_use_triton_indexer_explicit", default=False)
 _qsa_indexer_buffer_cache: ContextVar[dict[tuple[object, ...], tuple[torch.Tensor, torch.Tensor]] | None] = ContextVar(
     "qsa_indexer_buffer_cache", default=None
 )
@@ -1575,12 +1577,14 @@ def qsa_metadata_build_scope(
     """Expose the Qwen model state's replay mode during the parent metadata build."""
     token = _qsa_full_graph_replay.set(full_graph)
     use_triton_token = _qsa_use_triton_indexer.set(use_triton_indexer)
+    explicit_token = _qsa_use_triton_indexer_explicit.set(True)
     buffer_token = _qsa_indexer_buffer_cache.set({} if share_indexer_buffers else None)
     try:
         yield
     finally:
         _qsa_full_graph_replay.reset(token)
         _qsa_use_triton_indexer.reset(use_triton_token)
+        _qsa_use_triton_indexer_explicit.reset(explicit_token)
         _qsa_indexer_buffer_cache.reset(buffer_token)
 
 
@@ -1588,10 +1592,12 @@ def qsa_metadata_build_scope(
 def _qsa_torch_indexer_metadata_scope() -> Iterator[None]:
     """Force the Torch indexer metadata fallback for direct PCP builder calls."""
     token = _qsa_use_triton_indexer.set(False)
+    explicit_token = _qsa_use_triton_indexer_explicit.set(True)
     try:
         yield
     finally:
         _qsa_use_triton_indexer.reset(token)
+        _qsa_use_triton_indexer_explicit.reset(explicit_token)
 
 
 def _resolve_union_config(
@@ -2345,6 +2351,10 @@ def _build_qsa_indexer_metadata(common_attn_metadata: CommonAttentionMetadata, *
         kwargs.pop("k_work_metadata_buffer", None)
         kwargs.pop("request_capacity", None)
     use_triton_indexer = _qsa_use_triton_indexer.get()
+    if not _qsa_use_triton_indexer_explicit.get():
+        # Outside an explicit builder scope, keep the NPU wide-gate Triton path
+        # for NPU metadata and the Ascend/Torch fallbacks for host metadata.
+        use_triton_indexer = common.query_start_loc.device.type == "npu"
     buffer_cache = _qsa_indexer_buffer_cache.get()
     if buffer_cache is not None and len(buffers) >= 2:
         # Raw and compressed indexer caches derive identical token_to_req and
@@ -2358,7 +2368,7 @@ def _build_qsa_indexer_metadata(common_attn_metadata: CommonAttentionMetadata, *
         else:
             buffers = (*shared, *buffers[2:])
     if (
-        _qsa_use_triton_indexer.get()
+        use_triton_indexer
         and HAS_TRITON
         and common.num_reqs > 0
         and common.num_actual_tokens > 0
@@ -2406,11 +2416,7 @@ class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
     def _build_k_work(self) -> bool:
         # AscendQSAIndexer._update_and_compress uses raw coordinates and compressed
         # slots; only the opt-in draft in-place refresh consumes compression work.
-        return (
-            self.supports_draft_decode_metadata_update
-            and not self.is_circular_buffer
-            and self.compress_ratio != 1
-        )
+        return self.supports_draft_decode_metadata_update and not self.is_circular_buffer and self.compress_ratio != 1
 
     @classmethod
     def _compute_decode_prefill_split(
@@ -2452,7 +2458,12 @@ class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
             # Single-query decode has at most one token and one compression
             # work item per request. Allocate before any draft graph capture.
             self._draft_row_indices = torch.arange(self.request_capacity, dtype=torch.int32, device=self.device)
-        if enabled and not self.is_circular_buffer and self.compress_ratio != 1 and self.k_work_metadata_buffer.shape[0] == 0:
+        if (
+            enabled
+            and not self.is_circular_buffer
+            and self.compress_ratio != 1
+            and self.k_work_metadata_buffer.shape[0] == 0
+        ):
             max_tokens = self.token_to_req_buffer.shape[0]
             max_k_work = (max_tokens + (self.compress_ratio - 1) * self.request_capacity) // self.compress_ratio
             self.k_work_metadata_buffer = torch.empty(max_k_work, 2, dtype=torch.int32, device=self.device)
@@ -2467,64 +2478,15 @@ class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
     def build(
         self, common_prefix_len: int, common_attn_metadata: CommonAttentionMetadata, fast_build: bool = False
     ) -> qsa_indexer.QSAIndexerMetadata:
-        del common_prefix_len, fast_build
-        num_tokens = common_attn_metadata.num_actual_tokens
-        decode_threshold = self.reorder_batch_threshold
-        assert decode_threshold is not None
-        (
-            num_decodes,
-            num_prefills,
-            num_decode_tokens,
-            num_prefill_tokens,
-            decode_query_len,
-        ) = self._compute_decode_prefill_split(common_attn_metadata, decode_threshold)
-        assert num_decodes + num_prefills == common_attn_metadata.num_reqs
-        assert num_decode_tokens + num_prefill_tokens == num_tokens
-        build_k_work = self._build_k_work
-        k_work_metadata = self.k_work_metadata_buffer
-        request_capacity = None
-        if build_k_work:
-            num_requests = common_attn_metadata.query_start_loc.shape[0] - 1
-            request_capacity = self.request_capacity
-            max_num_work = (num_tokens + (self.compress_ratio - 1) * num_requests) // self.compress_ratio
-            k_work_metadata = self.k_work_metadata_buffer[:max_num_work]
-        token_to_req, logical_positions, visible_blocks, slot_mapping = qsa_indexer.build_qsa_metadata(
-            common_attn_metadata,
-            self.token_to_req_buffer,
-            self.logical_positions_buffer,
-            self.visible_blocks_buffer,
-            self.slot_mapping_buffer,
-            storage_block_size=self.storage_block_size,
-            compress_ratio=self.compress_ratio,
-            circular_buffer_size=self.kv_cache_spec.block_size if self.is_circular_buffer else 0,
-            k_work_metadata_buffer=k_work_metadata if build_k_work else None,
-            request_capacity=request_capacity,
-        )
-        metadata = qsa_indexer.QSAIndexerMetadata(
-            block_table=common_attn_metadata.block_table_tensor,
-            slot_mapping=slot_mapping,
-            seq_lens=common_attn_metadata.seq_lens,
-            query_start_loc=common_attn_metadata.query_start_loc,
-            token_to_req=token_to_req,
-            logical_positions=logical_positions,
-            visible_blocks=visible_blocks,
-            k_work_metadata=k_work_metadata,
-            common_slot_mapping=common_attn_metadata.slot_mapping,
-            num_actual_tokens=num_tokens,
-            num_decodes=num_decodes,
-            num_decode_tokens=num_decode_tokens,
-            num_prefills=num_prefills,
-            num_prefill_tokens=num_prefill_tokens,
-            max_query_len=common_attn_metadata.max_query_len,
-            decode_query_len=decode_query_len,
-            max_seq_len=common_attn_metadata.max_seq_len,
-            storage_block_size=self.storage_block_size,
-            compress_ratio=self.compress_ratio,
-        )
-        if self.supports_draft_decode_metadata_update and not self.is_circular_buffer and self.compress_ratio != 1:
+        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        if (
+            self.supports_draft_decode_metadata_update
+            and not self.is_circular_buffer
+            and self.compress_ratio != 1
+            and isinstance(metadata, qsa_indexer.QSAIndexerMetadata)
+        ):
             metadata.ascend_draft_slot_mapping = common_attn_metadata.slot_mapping  # type: ignore[attr-defined]
         return metadata
-
 
     def update_draft_decode_metadata(self, metadata: qsa_indexer.QSAIndexerMetadata) -> None:
         """Update fixed-shape draft rows without reading the live count on the host."""

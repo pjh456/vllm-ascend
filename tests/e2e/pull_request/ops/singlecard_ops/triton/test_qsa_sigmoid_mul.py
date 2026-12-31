@@ -4,13 +4,10 @@
 import pytest
 import torch
 
-from vllm_ascend.ops.triton.qwen4_exp.broadcast_union_inputs import broadcast_union_inputs
 from vllm_ascend.ops.triton.qwen4_exp.gate import (
-    qsa_masked_sigmoid_mul_out,
     qsa_sigmoid_mul_,
     qsa_sigmoid_mul_out,
 )
-from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 CORE_CASES = [
     pytest.param(1, 768, 1, id="decode"),
