@@ -17,6 +17,14 @@ from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
 HIDDEN_SIZE = 4
 
 
+@pytest.fixture(autouse=True)
+def _fake_pipeline_group(monkeypatch):
+    """UTs run without distributed groups; forward only checks the last rank."""
+    group = SimpleNamespace(is_first_rank=True, is_last_rank=True, world_size=1, rank=0)
+    monkeypatch.setattr(mtp_module, "get_pp_group", lambda: group)
+    monkeypatch.setattr(model_module, "get_pp_group", lambda: group)
+
+
 class _FakeLayer(nn.Module):
     def __init__(self):
         super().__init__()
