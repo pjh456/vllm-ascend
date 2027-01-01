@@ -15,6 +15,7 @@
 """Ascend wrapper for Qwen3.8-Flash-Next MTP."""
 
 from collections.abc import Iterable
+from contextlib import contextmanager
 from copy import copy
 from typing import TYPE_CHECKING, Any
 
@@ -256,6 +257,9 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
     """Qwen4Exp predictor adapted to Ascend's local PP drafter layout."""
 
     _prefill_rows: torch.Tensor | None = None
+    # (skip_post_attn, sample_rows) set by the V2 speculator's draft-prefill
+    # prune context; None outside that context.
+    _post_attn_prune: tuple[bool, torch.Tensor | None] | None = None
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
@@ -275,6 +279,20 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
         attn = getattr(layer, "self_attn", None)
         if isinstance(attn, AscendQwen4ExpQSAAttention) and attn.supports_mtp_prefill_rows():
             self._prefill_rows = rows
+
+    @contextmanager
+    def post_attn_prune_context(
+        self,
+        *,
+        skip_sample: bool,
+        sample_rows: torch.Tensor | None,
+    ):
+        prev = self._post_attn_prune
+        self._post_attn_prune = (skip_sample, sample_rows)
+        try:
+            yield
+        finally:
+            self._post_attn_prune = prev
 
     def _forward_prefill_rows(
         self, hidden_states: torch.Tensor, positions: torch.Tensor, rows: torch.Tensor
@@ -410,6 +428,12 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
         # full-token, and HC SP owns the local shard independently of MoE SP.
         if self.use_hc_sequence_parallel and not fused_entry_all_to_all:
             hidden_states = sp_shard(hidden_states)
+        # Draft prefill with skip_sample discards the draft output; skip the
+        # dead post-attention MoE work (port of upstream PR #29535). The
+        # num_tokens > num_reqs row compaction is already handled by the
+        # _prefill_rows fast path above, so only skip_sample needs pruning.
+        prune = self._post_attn_prune
+        skip_post_attn = bool(prune is not None and prune[0])
         hidden_states, block_output, injection = layer(
             hidden_states=hidden_states,
             prev_block_output=None,
@@ -418,7 +442,10 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
             input_ids=None,
             query_start_loc=None,
             ngram_context=None,
+            skip_post_attn=skip_post_attn,
         )
+        if skip_post_attn and block_output is None:
+            return hidden_states, hidden_states
         if not get_pp_group().is_last_rank:
             hidden_states = layer.mlp_hyper_connection.combine(hidden_states, block_output, injection)
             return IntermediateTensors({"hidden_states": hidden_states})

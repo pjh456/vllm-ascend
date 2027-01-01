@@ -178,6 +178,7 @@ if vllm_version_is("0.36.0"):
             query_start_loc: torch.Tensor | None,
             ngram_context: torch.Tensor | None,
             return_aux_hidden_state: bool = False,
+            skip_post_attn: bool = False,
         ) -> (
             tuple[torch.Tensor, torch.Tensor, torch.Tensor]
             | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
@@ -225,6 +226,12 @@ if vllm_version_is("0.36.0"):
             mlp_hc = self.mlp_hyper_connection
             if self.use_hc_sequence_parallel:
                 attn_out = upstream_model.sp_reduce_scatter(attn_out)
+            if skip_post_attn:
+                # Draft prefill with skip_sample only needs the KV/indexer
+                # caches attention wrote; the post-attention HC mix and MoE
+                # outputs are discarded. Port of upstream PR #29535's
+                # Glm5Next prune to the Qwen4Exp layer.
+                return attn_out, None, None
             hidden_states, block_input, injection = mlp_hc.combine_and_mix(hidden_states, attn_out, injection)
             if self.use_sequence_parallel:
                 # MoE consumes local tokens and returns complete local outputs.
