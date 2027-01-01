@@ -248,6 +248,9 @@ class AscendCompilationConfig:
     prefill_cudagraph_capture_token_sizes: list[int] | None = None
     prefill_piecewise_preserve_triton_block_batching: bool = True
     prefill_piecewise_preserve_block_batching_sizes: list[int] | None = None
+    # P2 opt-in: capture GDN / QSA attention bodies in private prefill ACL graphs.
+    enable_prefill_piecewise_gdn_capture: bool = False
+    enable_prefill_piecewise_qsa_capture: bool = False
 
     @model_validator(mode="before")
     @classmethod

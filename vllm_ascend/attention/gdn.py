@@ -31,6 +31,7 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import get_pcp_group
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
 from vllm.model_executor.utils import replace_parameter
@@ -52,6 +53,18 @@ from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
+)
+from vllm_ascend.models.qwen4_exp.p2_capture import (
+    MetadataKey,
+    private_capture_allowed,
+    private_capture_enabled,
+    run_private_graph,
+)
+from vllm_ascend.models.qwen4_exp.p2_capture import (
+    seq_digest as _p2_seq_digest,
+)
+from vllm_ascend.models.qwen4_exp.p2_capture import (
+    tensor_key as _p2_tensor_key,
 )
 from vllm_ascend.ops.gdn_checkpoint import (
     ensure_gdn_checkpoint_workspace,
@@ -1703,17 +1716,73 @@ def qwen_gdn_packed_attention_core_norm_scatter_with_output_fake(
     return None
 
 
-@eager_break_during_capture
-def qwen_gdn_packed_attention_core_norm_with_output(
-    mixed_qkvz: torch.Tensor,
-    mixed_ba: torch.Tensor,
-    core_attn_out: torch.Tensor,
-    layer_name: str,
-    is_prefill: bool,
-    packed_pcp: bool = False,
-) -> None:
+def _p2_gdn_enabled(layer) -> bool:
+    flag = getattr(layer, "_p2_gdn_capture_enabled", None)
+    if flag is None:
+        try:
+            flag = private_capture_enabled("enable_prefill_piecewise_gdn_capture")
+        except Exception:
+            flag = False
+        layer._p2_gdn_capture_enabled = flag
+    return flag
+
+
+def _p2_gdn_meta_raw_key(meta, pre, chunk, conv):
+    return (
+        meta.num_prefills,
+        meta.num_decodes,
+        getattr(meta, "num_spec_decodes", 0),
+        meta.num_prefill_tokens,
+        meta.num_decode_tokens,
+        meta.num_actual_tokens,
+        _p2_tensor_key(getattr(meta, "prefill_query_start_loc", None)),
+        _p2_tensor_key(getattr(meta, "prefill_state_indices", None)),
+        _p2_tensor_key(getattr(meta, "prefill_has_initial_state", None)),
+        _p2_tensor_key(getattr(meta, "non_spec_query_start_loc", None)),
+        _p2_tensor_key(getattr(meta, "non_spec_state_indices_tensor", None)),
+        _p2_tensor_key(getattr(conv, "query_start_loc", None)),
+        _p2_tensor_key(getattr(conv, "cache_indices", None)),
+        _p2_tensor_key(getattr(conv, "initial_state_mode", None)),
+        _p2_seq_digest(getattr(chunk, "cu_seqlens_host", None)),
+        _p2_seq_digest(getattr(chunk, "chunk_indices_chunk64_host", None)),
+        _p2_seq_digest(getattr(chunk, "chunk_indices_chunk32_host", None)),
+        _p2_seq_digest(getattr(chunk, "cu_seqlens_kern", None)),
+        _p2_tensor_key(getattr(chunk, "keep_meta", None)),
+    )
+
+
+def _p2_gdn_metadata_signature(layer, meta, mixed_qkvz, mixed_ba, core_attn_out):
+    # Finalized prefill metadata is shared by all GDN layers in this step.
+    # A shallow copy for a different cache group must rebuild its key.
+    cached = getattr(meta, "_p2_gdn_key", None)
+    if cached is None or cached[0] != id(meta):
+        pre = meta.non_spec_prefill_metadata
+        chunk = getattr(pre, "chunk", None)
+        conv = getattr(pre, "causal_conv1d", None)
+        cached = (id(meta), MetadataKey(_p2_gdn_meta_raw_key(meta, pre, chunk, conv)))
+        meta._p2_gdn_key = cached
+    static_key = getattr(layer, "_p2_gdn_static_key", None)
+    if static_key is None:
+        kv = getattr(layer, "kv_cache", None)
+        if isinstance(kv, (tuple, list)):
+            kv_keys = tuple(_p2_tensor_key(x) for x in kv)
+        elif isinstance(kv, torch.Tensor):
+            kv_keys = _p2_tensor_key(kv)
+        else:
+            kv_keys = None
+        static_key = kv_keys
+        layer._p2_gdn_static_key = static_key
+    return (
+        _p2_tensor_key(mixed_qkvz),
+        _p2_tensor_key(mixed_ba),
+        _p2_tensor_key(core_attn_out),
+        cached[1],
+        static_key,
+    )
+
+
+def _p2_gdn_body(layer, mixed_qkvz, mixed_ba, core_attn_out, layer_name, packed_pcp) -> None:
     context = get_forward_context()
-    layer = context.no_compile_layers[layer_name]
     attn_metadata = getattr(context, "attn_metadata", None)
     layer_meta = attn_metadata.get(layer_name) if isinstance(attn_metadata, dict) else None
     metadata = layer_meta if packed_pcp else None
@@ -1737,6 +1806,45 @@ def qwen_gdn_packed_attention_core_norm_with_output(
         scatter_idx=scatter.pcp_scatter_idx if scatter is not None else None,
         scatter_mask=scatter.pcp_scatter_mask if scatter is not None else None,
     )
+
+
+@eager_break_during_capture
+def qwen_gdn_packed_attention_core_norm_with_output(
+    mixed_qkvz: torch.Tensor,
+    mixed_ba: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    layer_name: str,
+    is_prefill: bool,
+    packed_pcp: bool = False,
+) -> None:
+    layer = get_forward_context().no_compile_layers[layer_name]
+    ctx = get_forward_context()
+    attn_metadata = getattr(ctx, "attn_metadata", None)
+    meta = attn_metadata.get(layer_name) if isinstance(attn_metadata, dict) else None
+    if (
+        _p2_gdn_enabled(layer)
+        and private_capture_allowed(getattr(layer, "vllm_config", None))
+        and get_pcp_group().world_size == 1
+        and isinstance(meta, GDNAttentionMetadata)
+        and meta.num_prefills == 1
+        and meta.num_decodes == 0
+        and getattr(meta, "num_spec_decodes", 0) == 0
+        and getattr(meta, "checkpoint", None) is None
+        and getattr(meta, "non_spec_prefill_metadata", None) is not None
+        and not torch.npu.is_current_stream_capturing()
+    ):
+        try:
+            sig = _p2_gdn_metadata_signature(layer, meta, mixed_qkvz, mixed_ba, core_attn_out)
+        except Exception:
+            logger.exception("P2 GDN signature failed for %s", layer_name)
+        else:
+            return run_private_graph(
+                layer,
+                "_p2_gdn_graph_cache",
+                sig,
+                partial(_p2_gdn_body, layer, mixed_qkvz, mixed_ba, core_attn_out, layer_name, packed_pcp),
+            )
+    _p2_gdn_body(layer, mixed_qkvz, mixed_ba, core_attn_out, layer_name, packed_pcp)
 
 
 def qwen_gdn_packed_attention_core_norm_with_output_fake(
