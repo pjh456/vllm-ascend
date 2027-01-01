@@ -416,6 +416,9 @@ class HardwareProfile:
     gdn_fixed_spec_recurrent_fallback_min_query_len: int | None = None
     # Long-query threshold for the opt-in QSA TP-prefill indexer path.
     qsa_prefill_query_sharding_min_query_len: int | None = None
+    # Minimum packed token count where a dense V copy is preferable to
+    # strided V reads in tree GDN Verify. None keeps the convolution view.
+    gdn_tree_contiguous_v_min_tokens: int | None = None
     # First row count where the integrated Qwen4Exp HC gate-mix wrapper is
     # faster than the one-row kernel on this hardware family.
     qwen4exp_hc_gate_mix_row_block_min_rows: int = 2048
@@ -629,6 +632,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             # TODO: Route Step5 back to CANN flash_attn and remove this exception
             # once CANN supports Step5 and the integration is validated.
             flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.STEP5}),
+            gdn_tree_contiguous_v_min_tokens=65,
             qwen4exp_hc_gate_mix_row_block_min_rows=1024,
             dcp_head_scatter_mode=DCP_HEAD_SCATTER_MULTI_ROW,
             requires_2d_nz_linear_input=True,

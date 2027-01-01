@@ -753,6 +753,15 @@ assumption; the native fused Python ABI does not expose its epsilon. Numerical
 agreement on a bounded operator matrix does not establish exact native parity or
 whole-model correctness. Leave the option disabled to retain prior tree behavior.
 
+For Qwen hybrid targets, add `--use-replayssm` to the DFlash2 command
+with `--additional-config '{"tree_spec_config":{"budget":32}}'`.
+Tree RecoverSSM records an update per candidate and replays only the
+accepted path. It reserves one recurrent checkpoint per request while
+preserving the convolution history, verification width and state dtype.
+Keep prefix caching disabled and use at most 32 draft nodes, excluding
+the root. Omit `--use-replayssm` for standard tree verification.
+Without `tree_spec_config`, the flag retains its linear decoding behavior.
+
 Use FA3 with custom mask support and a single pipeline stage without context
 parallelism. Use greedy decoding or temperature sampling with top_p=1, min_p=0
 and top_k disabled. Logit processors and output logprobs are unsupported.
