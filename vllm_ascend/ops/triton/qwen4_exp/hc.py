@@ -30,7 +30,6 @@ _HC_COMBINE_FINAL_BLOCK_SIZE = 1024
 _HC_COMBINE_FINAL_MAX_FULL_ROW_BLOCK = 4096
 _HC_COMBINE_FINAL_PERSISTENT_MIN_ROWS = 64
 
-
 @lru_cache(maxsize=1)
 def _textgr_decomposed_nz_supported() -> bool:
     return get_ascend_device_type() in {AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5}
@@ -518,8 +517,7 @@ def _hc_combine_final_kernel(
 ) -> None:
     row = tl.program_id(0).to(tl.int64)
     stream = tl.program_id(1)
-    tile = tl.program_id(2)
-    inner_offsets = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    inner_offsets = tl.arange(0, BLOCK_SIZE)
     mask = inner_offsets < GROUP_DIM
     offsets = stream * GROUP_DIM + inner_offsets
     residual = tl.load(
@@ -945,7 +943,8 @@ def _hc_combine_final(
         )
     output = residual.new_empty(residual.shape)
     if rows:
-        _hc_combine_final_kernel[(rows, hc_count, triton.cdiv(group_dim, _HC_COMBINE_FINAL_BLOCK_SIZE))](
+        block_size = triton.next_power_of_2(group_dim)
+        _hc_combine_final_kernel[(rows, hc_count, 1)](
             residual,
             block_output,
             residual if injection is None else injection,
@@ -959,7 +958,7 @@ def _hc_combine_final(
                 residual.shape[1],
                 hc_count,
                 injection is not None,
-                _HC_COMBINE_FINAL_BLOCK_SIZE,
+                block_size,
             ),
         )
     return output
