@@ -288,6 +288,8 @@ class ProducerIntegrationTest(unittest.TestCase):
             "nullcontext": nullcontext,
             "vllm_version_is": lambda _: False,
             "d2h_retire": lambda *args: None,
+            "begin_ep_comm_step": lambda **kwargs: events.append("ep_begin"),
+            "flush_ep_comm_step": lambda **kwargs: events.append("ep_flush"),
             "update_cos_sin": lambda _: events.append("rope"),
             "lmhead_tp_enable": lambda: False,
         }

@@ -62,6 +62,7 @@ class BaseState:
         self.history = torch.arange(3, dtype=torch.int32).repeat(8, 1).to(device)
         self.initial = self.history[0].clone()
         self.path = self.slot_mappings = None
+        self.recover = None
 
     def prepare_step(self, batch, counts, slots):
         self.path = None

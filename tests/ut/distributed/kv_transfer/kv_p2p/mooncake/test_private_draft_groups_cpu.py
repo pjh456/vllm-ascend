@@ -161,6 +161,7 @@ class TestPrivateDraftGroups(unittest.TestCase):
             engine_id="peer",
             te_rpc_port=9000,
             block_size=16,
+            transform_executor=None,
             side_channel_host="local",
             handshake_port=9001,
             _validate_kv_sharing_layers=lambda c: None,

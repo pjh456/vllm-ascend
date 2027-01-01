@@ -75,7 +75,7 @@ class TestMTPPrefixCapability(unittest.TestCase):
         config = self.config_class()
         self.assertFalse(config.gdn_batched_apc_linearization)
         config.gdn_batched_apc_linearization = True
-        with self.assertRaisesRegex(ValueError, "Batched GDN APC linearization currently requires MTP"):
+        with self.assertRaisesRegex(ValueError, "Batched GDN APC requires explicit DFlash target-state support"):
             config.validate_runtime(self.runtime(method="dflash", prefix=False))
 
 

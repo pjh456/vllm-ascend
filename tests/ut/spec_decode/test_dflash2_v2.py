@@ -359,6 +359,8 @@ def test_qwen4_exp_dflash2_aux_hidden_states(monkeypatch, source, layers, expect
     net.config = SimpleNamespace(hc_count=2, hidden_size=1, num_hidden_layers=2)
     net.use_hc_sequence_parallel = False
     net._mtp_hidden_buffer = None
+    net._mtp_buffer_name = None
+    net._dflash_aux_schema = None
     net.start_layer, net.end_layer = 0, 2
 
     # DeepStack adds 3 to both streams before the second layer.
@@ -614,7 +616,8 @@ def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
     )
     assert type(speculative.speculator_config) is DFlash2SpeculatorConfig
     if vllm_version_is("0.36.0"):
-        assert speculative.speculator_config.supports_watermarking is False
+        # The pinned vLLM 0.36 checkout enables watermarking for DFlash2.
+        assert speculative.speculator_config.supports_watermarking is True
     else:
         assert speculative.speculator_config.supports_watermarking is True
     assert speculative.speculator_config.speculator_class == (
@@ -887,6 +890,7 @@ def test_selector_scores_without_forward_context():
 @pytest.mark.parametrize("num_reqs_padded", [2, 4])
 def test_dflash_metadata_spans_padded_queries(monkeypatch, num_reqs_padded):
     speculator = AscendDFlashSpeculator.__new__(AscendDFlashSpeculator)
+    speculator._dflash_aux_consumer = None
     speculator.attn_architecture = "GQA"
     speculator.use_flashmla = False
     speculator.attn_backends = {name: AscendAttentionBackend for name in ("draft.0", "draft.1")}
@@ -945,6 +949,7 @@ def test_dflash_dummy_metadata_fits_draft_graph(monkeypatch, num_reqs_padded):
     from vllm.v1.worker.gpu.spec_decode import speculator as upstream_speculator
 
     speculator = AscendDFlashSpeculator.__new__(AscendDFlashSpeculator)
+    speculator._dflash_aux_consumer = None
     speculator.attn_backends = {"draft": AscendAttentionBackend}
     speculator.attn_architecture = "GQA"
     speculator.use_flashmla = False
@@ -1007,6 +1012,7 @@ def test_dflash_dummy_metadata_fits_draft_graph(monkeypatch, num_reqs_padded):
 @pytest.mark.parametrize("pcp_enabled", [False, True])
 def test_dflash_profiling_does_not_reuse_target_dp_counts(monkeypatch, dummy_run, skip_attn, pcp_enabled):
     speculator = AscendDFlashSpeculator.__new__(AscendDFlashSpeculator)
+    speculator._dflash_aux_consumer = None
     speculator.pcp_manager = object.__new__(pcp_module.AscendPCPManager) if pcp_enabled else None
     speculator.draft_logits = None
     speculator.input_buffers = InputBuffers(8, 8, torch.device("cpu"))
@@ -1048,6 +1054,7 @@ def test_dflash_profiling_does_not_reuse_target_dp_counts(monkeypatch, dummy_run
 @pytest.mark.parametrize("active_layers", [None, {"draft.1"}])
 def test_dflash_attention_uses_only_draft_layers_and_int32_slots(monkeypatch, active_layers):
     speculator = AscendDFlashSpeculator.__new__(AscendDFlashSpeculator)
+    speculator._dflash_aux_consumer = None
     speculator.context_kv_only = False
     speculator.device = torch.device("cpu")
     speculator.max_num_tokens = 8
@@ -1084,6 +1091,7 @@ def test_dflash_context_only_prefill_does_not_read_mla_builders(monkeypatch, win
         metadata_builders=[],
     )
     speculator = AscendDFlashSpeculator.__new__(AscendDFlashSpeculator)
+    speculator._dflash_aux_consumer = None
     speculator.context_kv_only = True
     speculator.device = torch.device("cpu")
     speculator.max_num_tokens = 8

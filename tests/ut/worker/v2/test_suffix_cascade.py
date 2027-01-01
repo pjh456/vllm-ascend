@@ -36,6 +36,16 @@ class _DummyDraftSpeculator(DraftModelSpeculator):
     def _init_draft_logits(self, target_model):
         self.init_draft_logits_steps.append(self.num_speculative_steps)
 
+    def init_cudagraph_manager(self, cudagraph_mode):
+        pass
+
+    def capture(self):
+        pass
+
+    def load_draft_model(self, target_model, target_attn_layer_names):
+        self.load_model(target_model)
+        return target_model
+
     def load_model(self, target_model):
         self._init_draft_logits(target_model)
 
