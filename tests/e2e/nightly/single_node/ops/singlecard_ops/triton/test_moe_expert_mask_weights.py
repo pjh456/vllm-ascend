@@ -83,10 +83,12 @@ def test_moe_expert_mask_weights_dynamic_compile_reuses_graph():
     compiled = torch.compile(moe_expert_mask_weights, backend=backend, fullgraph=True, dynamic=True)
     expert_map = torch.arange(64, device="npu", dtype=torch.int32)
     expert_map[::5] = -1
-    for rows in (1, 128):
+    # torch 2.13 on this container emits one specialized graph for the first
+    # shape, then one dynamic graph that every later shape must reuse.
+    for rows in (1, 128, 256):
         topk_weights = torch.randn(rows, 8, device="npu", dtype=torch.bfloat16)
         topk_ids = torch.randint(0, expert_map.numel(), topk_weights.shape, device="npu", dtype=torch.int32)
         actual = compiled(topk_weights, topk_ids, expert_map)
         expected = topk_weights * (expert_map[topk_ids] != -1)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    assert len(graphs) == 1, "Dynamic shapes must reuse one compiled graph"
+    assert len(graphs) == 2 and graphs[1] is graphs[-1], "Dynamic shapes must reuse one compiled graph"
