@@ -41,9 +41,18 @@ def selector(monkeypatch):
         pack_qsa_group_indices_npu=Mock(side_effect=fake_pack),
         qsa_store_kv_rows=Mock(),
         quantize_qsa_indexer_rows=Mock(),
+        # prepare_qli_query imports this helper at module load; the CPU stub
+        # only needs the import to resolve.
+        _qsa_indexer_div=Mock(side_effect=lambda values, divisor: values / divisor),
     )
     utilities = ModuleType("vllm.utils.torch_utils")
-    utilities.__dict__.update(canonicalize_singleton_dim_strides=Mock(side_effect=lambda tensor: tensor))
+    utilities.__dict__.update(
+        canonicalize_singleton_dim_strides=Mock(side_effect=lambda tensor: tensor),
+        # gate.py registers its fused ops at import time through this hook.
+        direct_register_custom_op=Mock(side_effect=lambda *args, **kwargs: None),
+        # model_state pulls the Mamba hybrid state chain through this module.
+        async_tensor_h2d=Mock(side_effect=lambda *args, **kwargs: None),
+    )
     preparation = ModuleType("vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare")
 
     def reference_prepare(query, lengths, starts, ratio):

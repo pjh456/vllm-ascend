@@ -123,13 +123,20 @@ class TestMTPHeldToken(unittest.TestCase):
         original = SamplingParams(max_tokens=1, extra_args={"user": 7})
         request = SimpleNamespace(prompt_token_ids=[11, 22, 33, 44], num_prompt_tokens=4, sampling_params=original)
         metadata.preserve_mtp_held_token(request)
+        import dataclasses
+
+        block_field = (
+            "packed_block_ids"
+            if "packed_block_ids" in {f.name for f in dataclasses.fields(NewRequestData)}
+            else "block_ids"
+        )
         worker = NewRequestData(
             req_id="p",
             prompt_token_ids=[11, 22, 33],
             mm_features=[],
             sampling_params=request.sampling_params,
             pooling_params=None,
-            packed_block_ids=(),
+            **{block_field: ()},
             num_computed_tokens=0,
             lora_request=None,
             prefill_token_ids=[11, 22, 33],
