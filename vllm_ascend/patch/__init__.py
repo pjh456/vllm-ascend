@@ -133,8 +133,9 @@
 #       Ascend config must be initialized before selecting the DyntraLB DP
 #       engine core. Upstream does not expose a hook for this runtime selection.
 #    How：
-#       Install the single `run_engine_core` wrapper: initialize the ascend
-#       config, select `DyntraLBDPEngineCoreProc` when DyntraLB is enabled,
+#       Install the single `run_engine_core` wrapper: load native general
+#       plugins before Ascend config resolves model capabilities, initialize
+#       the config, select `DyntraLBDPEngineCoreProc` when DyntraLB is enabled,
 #       then delegate to the upstream entry point stashed at import. Otherwise,
 #       leave the upstream DP engine core unchanged. In `spawn` children,
 #       unpickling this wrapper imports this module and installs the entry-point
