@@ -26,9 +26,8 @@ class TestMTPPrefixCapability(unittest.TestCase):
         cls.config_class = namespace["TreeSpecConfig"]
 
     @staticmethod
-    def runtime(method="mtp", prefix=True, eager=True, kv_transfer=False):
+    def runtime(method="mtp", prefix=True, eager=True):
         return SimpleNamespace(
-            kv_transfer_config=SimpleNamespace(kv_role="kv_consumer") if kv_transfer else None,
             speculative_config=SimpleNamespace(
                 method=method,
                 draft_model_config=SimpleNamespace(architectures=["DFlash2DraftModel"]),
@@ -72,9 +71,12 @@ class TestMTPPrefixCapability(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "eager target and draft"):
             self.validate(self.runtime(eager=False), {"supports_mtp_tree_prefix_caching": True})
 
-    def test_mtp_rejects_pd_until_its_transfer_contract_is_supported(self):
-        with self.assertRaisesRegex(ValueError, "colocated serving without KV transfer"):
-            self.validate(self.runtime(kv_transfer=True), {"supports_mtp_tree_prefix_caching": True})
+    def test_batched_gdn_apc_is_opt_in_and_rejects_other_draft_methods(self):
+        config = self.config_class()
+        self.assertFalse(config.gdn_batched_apc_linearization)
+        config.gdn_batched_apc_linearization = True
+        with self.assertRaisesRegex(ValueError, "Batched GDN APC linearization currently requires MTP"):
+            config.validate_runtime(self.runtime(method="dflash", prefix=False))
 
 
 if __name__ == "__main__":

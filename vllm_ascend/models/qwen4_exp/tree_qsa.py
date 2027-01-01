@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""Eager branch transactions for QSA terminal-fork verification.
+"""Eager branch transactions for QSA tree verification.
 
 Sibling queries use the existing sparse indexer and GBSA against the same
 parent cache state. Only the accepted leaf is committed. This reference path
@@ -16,10 +16,19 @@ import torch
 class PageRowJournal:
     """Save one mutable row per request, not complete prefix cache pages."""
 
-    def __init__(self, cache: torch.Tensor, slots: torch.Tensor, *, row_axis: int = 1):
+    def __init__(
+        self, cache: torch.Tensor, slots: torch.Tensor, *, row_axis: int = 1, use_strided_row_copy: bool = False
+    ):
         if row_axis not in (1, 2) or cache.ndim <= row_axis:
             raise ValueError("QSA journal requires a paged cache with row axis 1 or 2")
         self.cache = cache
+        if type(use_strided_row_copy) is not bool:
+            raise ValueError("use_strided_row_copy must be bool")
+        self.use_strided_row_copy = use_strided_row_copy
+        # The reference freezes blocks/rows below. Do not retain a mutable
+        # caller slot mapping as the candidate's later journal addresses.
+        self.row_copy_slots = slots.clone() if use_strided_row_copy else None
+        self.last_row_copy_dispatch: Any = None
         self.row_axis = row_axis
         self.block_size = cache.shape[row_axis]
         self.valid = slots >= 0
@@ -34,11 +43,28 @@ class PageRowJournal:
         self.leaves: list[torch.Tensor] = []
 
     def read(self) -> torch.Tensor:
+        if self.use_strided_row_copy:
+            from vllm_ascend.ops.triton.qwen4_exp.qsa_row_copy import try_gather_qsa_rows
+
+            assert self.row_copy_slots is not None
+            self.last_row_copy_dispatch = try_gather_qsa_rows(self.cache, self.row_copy_slots, row_axis=self.row_axis)
+            if self.last_row_copy_dispatch.supported:
+                assert self.last_row_copy_dispatch.value is not None
+                return self.last_row_copy_dispatch.value
         if self.row_axis == 1:
             return self.cache[self.blocks, self.rows]
         return self.cache[self.blocks, :, self.rows]
 
     def write(self, values: torch.Tensor) -> None:
+        if self.use_strided_row_copy:
+            from vllm_ascend.ops.triton.qwen4_exp.qsa_row_copy import try_scatter_qsa_rows_
+
+            assert self.row_copy_slots is not None
+            self.last_row_copy_dispatch = try_scatter_qsa_rows_(
+                self.cache, self.row_copy_slots, values, row_axis=self.row_axis
+            )
+            if self.last_row_copy_dispatch.supported:
+                return
         blocks = self.blocks.index_select(0, self.valid_indices)
         rows = self.rows.index_select(0, self.valid_indices)
         values = values.index_select(0, self.valid_indices)
@@ -88,7 +114,8 @@ class QSATerminalForkStep:
     ring does not need the previous request's open compression group.
     """
 
-    def __init__(self, layer: Any, batch: Any, tree: Any):
+    def __init__(self, layer: Any, batch: Any, tree: Any, *, use_strided_row_copy: bool = False):
+        self.use_strided_row_copy = use_strided_row_copy
         self.layer = layer
         self.batch = batch
         self.tree = tree
@@ -127,7 +154,11 @@ class QSATerminalForkStep:
         flat_rows = []
         lengths = []
         for request in requests:
-            local = nodes if nodes is not None else range(self.starts[request + 1] - self.starts[request])
+            local = (
+                nodes[request]
+                if isinstance(nodes, dict)
+                else (nodes if nodes is not None else range(self.starts[request + 1] - self.starts[request]))
+            )
             local = list(local)
             flat_rows.extend(self.starts[request] + node for node in local)
             lengths.append(len(local))
@@ -137,7 +168,9 @@ class QSATerminalForkStep:
             qsl_cpu.append(qsl_cpu[-1] + length)
         qsl = torch.tensor(qsl_cpu, dtype=raw.query_start_loc.dtype, device=device)
         token_to_req = torch.repeat_interleave(
-            torch.arange(len(requests), device=device), torch.tensor(lengths, device=device)
+            torch.arange(len(requests), device=device),
+            torch.tensor(lengths, device=device),
+            output_size=len(flat_rows),
         )
         selected_positions = positions.index_select(-1, rows)
         logical = selected_positions[0] if selected_positions.ndim == 2 else selected_positions
@@ -204,7 +237,7 @@ class QSATerminalForkStep:
             if value is None or name == "prepared_input":
                 selected[name] = None
             elif name == "select_rows":
-                raise ValueError("QSA terminal trees cannot use MTP prefill row compaction")
+                raise ValueError("QSA tree transactions cannot use MTP prefill row compaction")
             else:
                 selected[name] = value.index_select(0, rows)
         local_output = output.new_empty((rows.shape[0], *output.shape[1:]))
@@ -264,13 +297,29 @@ class QSATerminalForkStep:
         raw = metadata[layer.indexer.raw_key_cache.prefix]
         compressed = metadata[layer.indexer.compressed_key_cache.prefix]
         journals = [
-            PageRowJournal(cache, main.slot_mapping, row_axis=layer._qsa_tree_row_axis) for cache in layer.kv_cache
+            PageRowJournal(
+                cache,
+                main.slot_mapping,
+                row_axis=layer._qsa_tree_row_axis,
+                use_strided_row_copy=self.use_strided_row_copy,
+            )
+            for cache in layer.kv_cache
         ]
-        journals.append(PageRowJournal(layer.indexer.raw_key_cache.key_cache, raw.slot_mapping))
+        journals.append(
+            PageRowJournal(
+                layer.indexer.raw_key_cache.key_cache, raw.slot_mapping, use_strided_row_copy=self.use_strided_row_copy
+            )
+        )
         rope = layer.indexer.raw_key_cache.rope_position_cache
         if rope is not None:
-            journals.append(PageRowJournal(rope, raw.slot_mapping))
-        journals.append(PageRowJournal(layer.indexer.compressed_key_cache.kv_cache, compressed.slot_mapping))
+            journals.append(PageRowJournal(rope, raw.slot_mapping, use_strided_row_copy=self.use_strided_row_copy))
+        journals.append(
+            PageRowJournal(
+                layer.indexer.compressed_key_cache.kv_cache,
+                compressed.slot_mapping,
+                use_strided_row_copy=self.use_strided_row_copy,
+            )
+        )
         return journals
 
     def commit(self, path: torch.Tensor, num_sampled: torch.Tensor) -> None:
@@ -288,3 +337,156 @@ class QSATerminalForkStep:
         leaf = torch.where(accepted, leaf, -1)
         for journal in self.journals:
             journal.commit(leaf)
+
+
+class QSATreeRowJournal:
+    """Snapshot unique mutable rows and retain their batch-request ownership.
+
+    Siblings write the same logical positions. Journal each physical row once
+    rather than issuing conflicting indexed writes or cloning prefix pages.
+    Allocator CoW must already make every mutable row request-private.
+    """
+
+    def __init__(self, cache, slots, owners, *, row_axis=1, use_strided_row_copy: bool = False):
+        valid = torch.nonzero(slots >= 0, as_tuple=False).flatten()
+        slots, inverse = torch.unique(slots.index_select(0, valid), sorted=True, return_inverse=True)
+        self.owners = torch.empty(slots.shape[0], dtype=torch.long, device=slots.device)
+        # Duplicate destinations have the same owner by the private-tail
+        # allocation contract, so this integer scatter is idempotent.
+        self.owners.scatter_(0, inverse, owners.index_select(0, valid).long())
+        self.rows = PageRowJournal(cache, slots, row_axis=row_axis, use_strided_row_copy=use_strided_row_copy)
+
+    def restore_nodes(self, nodes):
+        self.rows.commit(nodes.index_select(0, self.owners))
+
+    def save_node(self):
+        self.rows.save_leaf()
+
+    def restore_initial(self):
+        self.rows.restore_parent()
+
+
+# TODO: Replace the node-serial reference when the sparse indexer and GBSA
+# expose ancestor masks together with branch-local cache stores.
+class QSAGeneralTreeStep(QSATerminalForkStep):
+    """Correctness reference for per-request, runtime-generated parent trees.
+
+    Each topologically ordered query executes the existing sparse indexer and
+    GBSA from its own parent's cache snapshot. Snapshots contain only unique
+    actual write rows. Shared committed prefix pages are never copied. This
+    deliberately serializes the node axis, not requests, and remains eager-only.
+    Runtime parent validation and RoPE depth adjustment belong to the existing
+    SpecTreeInputs producer, as for PLE/GDN tree metadata.
+    """
+
+    def __init__(self, layer: Any, batch: Any, tree: Any, *, use_strided_row_copy: bool = False):
+        self.use_strided_row_copy = use_strided_row_copy
+        self.layer = layer
+        self.batch = batch
+        self.tree = tree
+        parents = batch.spec_tree_parents
+        if parents.ndim != 2 or parents.shape[0] < batch.num_reqs:
+            raise ValueError("QSA runtime parents must have one matrix row per batch request")
+        if parents.dtype not in (torch.int32, torch.int64):
+            raise ValueError("QSA runtime parent indices must be integer tensors")
+        self.slots = parents.shape[1]
+        self.max_depth = int(getattr(tree, "max_depth", self.slots - 1))
+        if not 0 <= self.max_depth < self.slots:
+            raise ValueError("QSA maximum tree depth must fit its node budget")
+        self.starts = batch.query_start_loc_np[: batch.num_reqs + 1].tolist()
+        self.widths = [self.starts[i + 1] - self.starts[i] for i in range(batch.num_reqs)]
+        if any(tree.counts_host[i] >= 0 and self.widths[i] > self.slots for i in range(batch.num_reqs)):
+            raise ValueError("QSA tree query exceeds its allocated node budget")
+        self.requests = [i for i in range(batch.num_reqs) if tree.counts_host[i] >= 0 and self.widths[i] > 0]
+        self.ordinary = [i for i in range(batch.num_reqs) if tree.counts_host[i] < 0 and self.widths[i] > 0]
+        self.journals: list[QSATreeRowJournal] = []
+        self._request_indices = None
+
+    def _make_tree_journals(self, metadata, positions):
+        from vllm.models.qwen4_exp.common.qsa_indexer import circular_qsa_slot_mapping
+
+        layer = self.layer
+        _, _, view = self._stage(metadata, self.requests, None, positions)
+        main = view[layer.layer_name]
+        raw = view[layer.indexer.raw_key_cache.prefix]
+        compressed = view[layer.indexer.compressed_key_cache.prefix]
+        # A flattened tree is not a contiguous circular-ring write sequence.
+        # Do not trim rows according to physical query offsets: many physical
+        # nodes can have one logical depth and therefore one shared write row.
+        raw_slots = circular_qsa_slot_mapping(
+            raw.block_table, raw.token_to_req, raw.logical_positions, raw.storage_block_size
+        )
+        raw_slots = torch.where(main.slot_mapping >= 0, raw_slots, -1)
+        owners = raw.token_to_req.long()
+        journals = [
+            QSATreeRowJournal(
+                cache,
+                main.slot_mapping,
+                owners,
+                row_axis=layer._qsa_tree_row_axis,
+                use_strided_row_copy=self.use_strided_row_copy,
+            )
+            for cache in layer.kv_cache
+        ]
+        journals.append(
+            QSATreeRowJournal(
+                layer.indexer.raw_key_cache.key_cache, raw_slots, owners, use_strided_row_copy=self.use_strided_row_copy
+            )
+        )
+        rope = layer.indexer.raw_key_cache.rope_position_cache
+        if rope is not None:
+            journals.append(QSATreeRowJournal(rope, raw_slots, owners, use_strided_row_copy=self.use_strided_row_copy))
+        journals.append(
+            QSATreeRowJournal(
+                layer.indexer.compressed_key_cache.kv_cache,
+                compressed.slot_mapping,
+                owners,
+                use_strided_row_copy=self.use_strided_row_copy,
+            )
+        )
+        return journals
+
+    def run(self, metadata, hidden_states, positions, output, kwargs):
+        output.zero_()
+        if self.ordinary:
+            rows, selected_positions, view = self._stage(metadata, self.ordinary, None, positions)
+            self._call(rows, selected_positions, view, hidden_states, output, kwargs)
+        if not self.requests:
+            return
+        if hasattr(torch, "npu") and torch.npu.is_current_stream_capturing():
+            raise ValueError("QSA general tree transactions require eager execution")
+        if self.batch.spec_tree_parents.device != positions.device:
+            raise ValueError("QSA runtime parents and query positions must be on the same device")
+        raw = metadata[self.layer.indexer.raw_key_cache.prefix]
+        depth_bound = min(self.max_depth, max(self.widths[request] for request in self.requests) - 1)
+        if depth_bound + int(self.layer.indexer.compress_ratio) > raw.storage_block_size:
+            raise ValueError("QSA tree raw ring must retain the complete path and open compression group")
+        indices = torch.tensor(self.requests, dtype=torch.long, device=positions.device)
+        parents = self.batch.spec_tree_parents.index_select(0, indices)
+        self.journals = self._make_tree_journals(metadata, positions)
+        self._request_indices = indices
+        for node in range(max(self.widths[request] for request in self.requests)):
+            active = [request for request in self.requests if self.widths[request] > node]
+            present = torch.tensor(
+                [self.widths[request] > node for request in self.requests], dtype=torch.bool, device=positions.device
+            )
+            parent = torch.where(present, parents[:, node], -1).long()
+            for journal in self.journals:
+                journal.restore_nodes(parent)
+            rows, selected_positions, view = self._stage(metadata, active, [node], positions)
+            self._call(rows, selected_positions, view, hidden_states, output, kwargs)
+            for journal in self.journals:
+                journal.save_node()
+        for journal in self.journals:
+            journal.restore_initial()
+
+    def commit(self, path: torch.Tensor, num_sampled: torch.Tensor) -> None:
+        if self._request_indices is None:
+            return
+        indices = self._request_indices
+        counts = num_sampled.index_select(0, indices)
+        selected_path = path.index_select(0, indices)
+        end = selected_path.gather(1, (counts - 1).clamp(0, selected_path.shape[1] - 1).long()[:, None]).squeeze(1)
+        end = torch.where(counts > 0, end, -1)
+        for journal in self.journals:
+            journal.restore_nodes(end)

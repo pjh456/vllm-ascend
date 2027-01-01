@@ -2253,10 +2253,23 @@ class _QSAIndexerCacheBinding:
 
 
 class AscendQSARawKeyCache(_QSAIndexerCacheBinding, QSARawKeyCache):
+    if hasattr(QSARawKeyCache, "get_block_size_alignment"):
+
+        def get_block_size_alignment(self, vllm_config) -> int:
+            from .pd_cache_config import get_qsa_raw_cache_config
+
+            native = super().get_block_size_alignment(vllm_config)
+            return get_qsa_raw_cache_config(vllm_config).resolve(self.compress_ratio, native)
+
     def get_kv_cache_config(self, vllm_config):
         # Newer planners already include the ring in block-size alignment.
         if hasattr(self, "get_block_size_alignment"):
             return super().get_kv_cache_config(vllm_config)
+        from .pd_cache_config import get_qsa_raw_cache_config
+
+        configured = get_qsa_raw_cache_config(vllm_config)
+        if configured.minimum_capacity is not None or configured.capacities_by_ratio:
+            raise ValueError("QSA PD raw capacity overrides require the native QSA block-alignment API")
         span = self.compress_ratio + vllm_config.num_speculative_tokens
         capacity = round_up(span, self.compress_ratio)
         block_size = self.cache_config.block_size
@@ -2717,6 +2730,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     supports_dcp = True
     supports_qsa_terminal_fork = True
     supports_mtp_tree = True
+    supports_dflash_tree = True
     supports_qsa_tree_graph = False
     hisparse_cache: "HiSparseCacheHandle | None" = None
     qkv_proj: nn.Module
@@ -2910,23 +2924,54 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             self.fuse_indexer_projection = True
 
     def prepare_tree_step(self, batch: Any) -> None:
-        """Bind only the target layer's current terminal-fork transaction."""
+        """Bind the target's method-specific cache transaction for this batch."""
         self._qsa_tree_step = None
         tree = getattr(self, "tree_state", None)
         if tree is None or getattr(batch, "is_dummy", False) or not batch.num_draft_tokens:
             return
-        from .tree_qsa import QSATerminalForkStep
+        from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
 
-        step = QSATerminalForkStep(self, batch, tree)
-        if step.leaf_width <= 1 or not step.requests:
+        from .tree_qsa import QSAGeneralTreeStep, QSATerminalForkStep
+
+        config = get_tree_spec_config(self.vllm_config)
+        step_cls = QSAGeneralTreeStep if getattr(tree, "mode", None) == "dflash" else QSATerminalForkStep
+        use_strided_row_copy = config is not None and config.qsa_strided_row_copy
+        step: Any = step_cls(self, batch, tree, use_strided_row_copy=use_strided_row_copy)
+        if getattr(tree, "mode", None) == "dflash" and getattr(tree, "qsa_chain_mode", "off") != "off":
+            from .tree_qsa_chain import QSAChainTransaction
+
+            step = QSAChainTransaction(
+                self, batch, tree, tree.qsa_chain_mode, use_strided_row_copy=use_strided_row_copy
+            )
+        if getattr(tree, "mode", None) == "dflash" and getattr(tree, "qsa_canonical_mode", "off") != "off":
+            from .tree_qsa_canonical import QSACanonicalTransaction, QSAGroupedCanonicalTransaction
+
+            canonical_cls = (
+                QSAGroupedCanonicalTransaction
+                if config is not None and config.qsa_canonical_request_groups
+                else QSACanonicalTransaction
+            )
+            step = canonical_cls(
+                self,
+                batch,
+                tree,
+                tree.qsa_canonical_mode,
+                use_strided_row_copy=use_strided_row_copy,
+                **(
+                    {"split_ordinary": config.qsa_mixed_ordinary_groups}
+                    if canonical_cls is QSAGroupedCanonicalTransaction
+                    else {}
+                ),
+            )
+        if not step.requests:
             return
         parallel = self.vllm_config.parallel_config
         if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
-            raise ValueError("QSA terminal trees require PCP=DCP=1")
+            raise ValueError("QSA trees require PCP=DCP=1")
         if self.hisparse_cache is not None or layer_kv_format(self) is not QSAKVCacheFormat.BF16:
-            raise ValueError("QSA terminal trees require BF16 KV without HiSparse")
+            raise ValueError("QSA trees require BF16 KV without HiSparse")
         if getattr(self.indexer, "qsa_indexer_format", QSAIndexerFormat.BF16) is not QSAIndexerFormat.BF16:
-            raise ValueError("QSA terminal trees require a BF16 indexer cache")
+            raise ValueError("QSA trees require a BF16 indexer cache")
         _, layout = resolve_qsa_kv_layout(self.kv_cache[0])
         self._qsa_tree_row_axis = 2 if layout == "PA_BNBD" else 1
         self._qsa_tree_step = step
