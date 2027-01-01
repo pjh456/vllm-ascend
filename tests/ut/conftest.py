@@ -283,6 +283,13 @@ if not _npu_available:
         return_value=(MagicMock(), MagicMock())
     )
 
+import torch
+
+if not torch.version.cuda:
+    # CPU-only torch: vllm.platforms.rocm reads gcnArchName via
+    # torch.cuda.get_device_properties at import time; stub it for CPU UTs.
+    torch.cuda.get_device_properties = lambda *a, **k: types.SimpleNamespace(gcnArchName="gfx950")
+
 adapt_patch()
 adapt_patch(True)
 

@@ -49,6 +49,17 @@ for _name in _installed_stub_names:
     sys.modules.pop(_name, None)
 
 
+@pytest.fixture(autouse=True)
+def _init_ascend_config_for_cache_tests():
+    """npugraph_ex cache replay reads the global Ascend compilation config."""
+    import vllm_ascend.ascend_config as ascend_config_module
+
+    if ascend_config_module._ASCEND_CONFIG is None:
+        ascend_config_module._ASCEND_CONFIG = ascend_config_module.AscendConfig(
+            sparse_kv_offload_config=SimpleNamespace(enabled=False)
+        )
+
+
 def _run_configure_backend(mode, capture_sizes, enable_super_kernel=False):
     vllm_config = SimpleNamespace(
         compilation_config=SimpleNamespace(
@@ -140,17 +151,23 @@ def test_super_kernel_options_enabled():
 
 @pytest.mark.parametrize("cache_dir", ["cache", None])
 def test_patch_restored_after_compile_failure(monkeypatch, cache_dir):
+    original_aot = MagicMock(name="aot_module_simplified")
+
     class Compiler:
         _get_compiled_gm = MagicMock()
 
-    original = Compiler._get_compiled_gm
-
     def fail_compile(graph, example_inputs):
-        assert Compiler._get_compiled_gm is not original
+        if cache_dir is not None:
+            # Capture arms the aot_module_simplified patch only when a cache
+            # path exists; without one the compile runs unpatched.
+            assert nfx_mod.aot_module_simplified is not original_aot
+        else:
+            assert nfx_mod.aot_module_simplified is original_aot
         raise RuntimeError("compile failed")
 
     nge = MagicMock()
-    nge.npu_fx_compiler = SimpleNamespace(_NpuFxCompiler=Compiler)
+    nfx_mod = SimpleNamespace(_NpuFxCompiler=Compiler, aot_module_simplified=original_aot)
+    nge.npu_fx_compiler = nfx_mod
     nge.get_npu_backend.return_value = fail_compile
     monkeypatch.setitem(sys.modules, "npugraph_ex", nge)
     monkeypatch.setitem(sys.modules, "npugraph_ex.npu_fx_compiler", nge.npu_fx_compiler)
@@ -170,7 +187,7 @@ def test_patch_restored_after_compile_failure(monkeypatch, cache_dir):
             cache_dir=cache_dir,
         )
 
-    assert Compiler._get_compiled_gm is original
+    assert nfx_mod.aot_module_simplified is original_aot
 
 
 def test_artifact_signature_is_stable_for_same_input_contract():
@@ -397,9 +414,14 @@ def _make_compiler():
     return compiler
 
 
+def _aot_cache_path(tmp_path, key, num_inputs):
+    """Reconstructed artifact name load() derives from key + input contract."""
+    return tmp_path / f"{key}_aot_v1_{ci._artifact_signature([object()] * num_inputs)}"
+
+
 def test_load_ignores_stale_entry_on_signature_mismatch(tmp_path, monkeypatch):
     """Mismatched cached kernel arity must be ignored and recompiled."""
-    path = tmp_path / "artifact_compile_range_1_4096_subgraph_1"
+    path = _aot_cache_path(tmp_path, "artifact_compile_range_1_4096_subgraph_1", 11)
     _write_kernel_code(path, 8)
 
     recompiles = []
@@ -433,7 +455,7 @@ def test_load_ignores_stale_entry_on_signature_mismatch(tmp_path, monkeypatch):
 
 def test_load_replays_cached_entry_when_signature_matches(tmp_path, monkeypatch):
     """Healthy cached entry must be replayed without recompiling."""
-    path = tmp_path / "artifact_ok"
+    path = _aot_cache_path(tmp_path, "artifact_ok", 9)
     _write_kernel_code(path, 9)
     sentinel = lambda *a, **k: None  # noqa: E731
 
@@ -471,7 +493,7 @@ def test_load_replays_cached_entry_when_signature_matches(tmp_path, monkeypatch)
 )
 def test_load_replays_cached_entry_when_signature_matches_single_arg(tmp_path, monkeypatch, signature):
     """A one-argument cached kernel must pass the signature check and replay."""
-    path = tmp_path / "artifact_ok_single"
+    path = _aot_cache_path(tmp_path, "artifact_ok_single", 1)
     path.write_text(f"def kernel(*args):\n    {signature}\n")
     sentinel = lambda *a, **k: None  # noqa: E731
 
@@ -500,7 +522,7 @@ def test_load_replays_cached_entry_when_signature_matches_single_arg(tmp_path, m
 
 def test_load_skips_validation_when_signature_pattern_absent(tmp_path, monkeypatch):
     """Unparsable cache entries keep the old replay behaviour (fail-open)."""
-    path = tmp_path / "artifact_nopattern"
+    path = _aot_cache_path(tmp_path, "artifact_nopattern", 7)
     path.write_text("def kernel(*args):\n    pass\n")
     sentinel = lambda *a, **k: None  # noqa: E731
 

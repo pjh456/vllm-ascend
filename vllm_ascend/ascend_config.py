@@ -2151,6 +2151,7 @@ class SchedulerConfig:
 
     recompute_scheduler_enable: bool = False
     decoder_append_prefill_enable: bool = False
+    enable_balance_scheduling: bool = False
     short_request_first_config: ShortRequestFirstConfig = dataclasses.field(default_factory=ShortRequestFirstConfig)
     batch_job_sched_config: BatchJobSchedConfig = dataclasses.field(default_factory=BatchJobSchedConfig)
     dyntra_lb_config: DyntraLBConfig = dataclasses.field(default_factory=DyntraLBConfig)
@@ -2188,6 +2189,7 @@ class SchedulerConfig:
 
         resolved = {
             "recompute_scheduler_enable": _resolve("recompute_scheduler_enable", False),
+            "enable_balance_scheduling": _resolve("enable_balance_scheduling", False),
             # Let pydantic coerce the resolved dicts into typed sub-configs.
             "short_request_first_config": _resolve("short_request_first_config", {}),
             "batch_job_sched_config": _resolve("batch_job_sched_config", {}),

@@ -439,7 +439,12 @@ def test_model_state_prepares_padded_positions_within_rope_capacity(monkeypatch,
         parallel_config=SimpleNamespace(tensor_parallel_size=tp),
     )
     state = model_state.AscendQwen4ExpModelState(config, torch.nn.Identity(), None, torch.device("cpu"))
-    batch = SimpleNamespace(positions=torch.arange(capacity + 1), num_tokens_after_padding=capacity)
+    batch = SimpleNamespace(
+        positions=torch.arange(capacity + 1),
+        num_tokens_after_padding=capacity,
+        is_dummy=False,
+        spec_tree_parents=None,
+    )
     model_inputs = {}
     cache = layer.rotary_emb.cos_sin_cache
     if capture is not None:
