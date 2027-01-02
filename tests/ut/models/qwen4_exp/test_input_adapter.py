@@ -901,6 +901,8 @@ def test_qli_padded_query_heads_picks_smallest_tile(heads, expected):
     import vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query as qli_prepare
 
     assert qli_prepare.qli_padded_query_heads(heads) == expected
+
+
 class _NpuDevice:
     type = "npu"
 

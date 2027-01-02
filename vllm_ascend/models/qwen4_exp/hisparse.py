@@ -44,7 +44,6 @@ from .hisparse_c8 import (
 from .lightning_indexer import QSAIndexerMetadataProtocol
 from .qsa import AscendQSABackend, AscendQSAMetadataBuilder, AscendQwen4ExpQSAAttention, _store_qsa_cache_rows
 
-
 # Bound temporary staged KV / unpacked K,V memory when many long prefix-hit
 # requests share a single prefill step.
 _MAX_STAGED_PREFILL_BLOCKS = 2048

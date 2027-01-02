@@ -30,6 +30,7 @@ _HC_COMBINE_FINAL_BLOCK_SIZE = 1024
 _HC_COMBINE_FINAL_MAX_FULL_ROW_BLOCK = 4096
 _HC_COMBINE_FINAL_PERSISTENT_MIN_ROWS = 64
 
+
 @lru_cache(maxsize=1)
 def _textgr_decomposed_nz_supported() -> bool:
     return get_ascend_device_type() in {AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5}
