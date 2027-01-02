@@ -539,7 +539,15 @@ def get_qsa_hisparse_kv_cache_groups(
         for name, lc in layer_configs.items()
         if name not in sparse_layers and not isinstance(lc.spec, HiSparsePageSpec)
     }
-    regular_groups = get_kv_cache_groups(vllm_config, other_specs) if other_specs else []
+    # Keep draft regular layers (e.g. MTP raw circular indexer rings) on their
+    # own block table, matching Qwen4 prefill grouping. Sharing one regular
+    # group between target and draft gives each layer the same local block ids
+    # but different remote block ids, which Mooncake Pull rejects.
+    target_other_specs = {name: lc for name, lc in other_specs.items() if not lc.is_draft}
+    draft_other_specs = {name: lc for name, lc in other_specs.items() if lc.is_draft}
+    regular_groups = get_kv_cache_groups(vllm_config, target_other_specs) if target_other_specs else []
+    if draft_other_specs:
+        regular_groups.extend(get_kv_cache_groups(vllm_config, draft_other_specs))
     block_bytes = max((g.page_size_bytes for g in regular_groups), default=0)
     page_layer_configs = get_hisparse_page_layer_configs(vllm_config, sparse_layers)
 
