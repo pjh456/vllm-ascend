@@ -778,10 +778,142 @@ def try_store_qsa_int8_c8_hisparse_rows(
     return True
 
 
+@triton.jit(do_not_specialize=("num_rows", "phys_stride"))
+def _gather_bf16_qsa_hisparse_rows_kernel(
+    packed_i32_ptr,
+    physical_ptr,
+    keys_i32_ptr,
+    vals_i32_ptr,
+    invalid_u8_ptr,
+    num_rows,
+    phys_stride,
+    WIDTH: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+    NUM_BLOCKS: tl.constexpr,
+    DIM_I32: tl.constexpr,
+    ROW_I32: tl.constexpr,
+):
+    """Gather compacted BF16 K/V rows directly into contiguous BNSD K, V and invalid mask."""
+    pid = tl.program_id(0)
+    q = pid // NUM_BLOCKS
+    blk = pid % NUM_BLOCKS
+    w0 = blk * BLOCK_W
+    dim = tl.arange(0, DIM_I32)
+    p_row = physical_ptr + q * phys_stride
+    n_w = tl.minimum(BLOCK_W, WIDTH - w0)
+    dst_base = q.to(tl.int64) * WIDTH + w0
+
+    w_vec = tl.arange(0, BLOCK_W)
+    w_mask = (w0 + w_vec) < WIDTH
+    phys_blk = tl.load(p_row + w0 + w_vec, mask=w_mask, other=-1)
+    inv_blk = (phys_blk < 0) | (phys_blk >= num_rows)
+    tl.store(invalid_u8_ptr + dst_base + w_vec, tl.where(inv_blk, 1, 0).to(tl.uint8), mask=w_mask)
+
+    valid_cnt = tl.sum(tl.where(w_mask & (~inv_blk), 1, 0), 0)
+    z = tl.zeros((DIM_I32,), dtype=tl.int32)
+    if valid_cnt == 0:
+        for i in range(0, n_w):
+            drow = dst_base + i
+            tl.store(keys_i32_ptr + drow * DIM_I32 + dim, z)
+            tl.store(vals_i32_ptr + drow * DIM_I32 + dim, z)
+        return
+
+    k4 = tl.arange(0, 4)
+    i = 0
+    while i + 4 <= n_w:
+        p0 = tl.load(p_row + w0 + i + 0)
+        p1 = tl.load(p_row + w0 + i + 1)
+        p2 = tl.load(p_row + w0 + i + 2)
+        p3 = tl.load(p_row + w0 + i + 3)
+        ok4 = (p0 >= 0) & (p1 == p0 + 1) & (p2 == p0 + 2) & (p3 == p0 + 3) & (p3 < num_rows)
+        drow0 = dst_base + i
+        if ok4:
+            soff0 = p0.to(tl.int64) * ROW_I32
+            src_4 = soff0 + k4[:, None] * ROW_I32 + dim[None, :]
+            dst_4 = (drow0 + k4[:, None]) * DIM_I32 + dim[None, :]
+            tl.store(keys_i32_ptr + dst_4, tl.load(packed_i32_ptr + src_4))
+            tl.store(vals_i32_ptr + dst_4, tl.load(packed_i32_ptr + src_4 + DIM_I32))
+        else:
+            for k in tl.static_range(4):
+                ph = tl.load(p_row + w0 + i + k)
+                drow = drow0 + k
+                if (ph >= 0) & (ph < num_rows):
+                    soff = ph.to(tl.int64) * ROW_I32
+                    tl.store(keys_i32_ptr + drow * DIM_I32 + dim, tl.load(packed_i32_ptr + soff + dim))
+                    tl.store(vals_i32_ptr + drow * DIM_I32 + dim, tl.load(packed_i32_ptr + soff + DIM_I32 + dim))
+                else:
+                    tl.store(keys_i32_ptr + drow * DIM_I32 + dim, z)
+                    tl.store(vals_i32_ptr + drow * DIM_I32 + dim, z)
+        i += 4
+    while i < n_w:
+        ph = tl.load(p_row + w0 + i)
+        drow = dst_base + i
+        if (ph >= 0) & (ph < num_rows):
+            soff = ph.to(tl.int64) * ROW_I32
+            tl.store(keys_i32_ptr + drow * DIM_I32 + dim, tl.load(packed_i32_ptr + soff + dim))
+            tl.store(vals_i32_ptr + drow * DIM_I32 + dim, tl.load(packed_i32_ptr + soff + DIM_I32 + dim))
+        else:
+            tl.store(keys_i32_ptr + drow * DIM_I32 + dim, z)
+            tl.store(vals_i32_ptr + drow * DIM_I32 + dim, z)
+        i += 1
+
+
+def try_gather_bf16_qsa_hisparse_rows(
+    packed: torch.Tensor,
+    physical: torch.Tensor,
+    num_rows: int,
+    head_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Gather single-head BF16 HiSparse rows directly into contiguous BNSD K/V and bool mask."""
+    if (
+        not HAS_TRITON
+        or packed.device.type != "npu"
+        or packed.dtype != torch.bfloat16
+        or packed.ndim != 3
+        or head_dim != 256
+        or packed.shape[-1] != 2 * head_dim
+        or packed.stride(-1) != 1
+        or packed.stride(1) != 2 * head_dim
+        or packed.stride(0) % packed.stride(1) != 0
+        or packed.storage_offset() % 2 != 0
+        or physical.device != packed.device
+        or physical.dtype != torch.int32
+        or physical.ndim != 2
+        or physical.stride(1) != 1
+        or not physical.shape[0]
+        or not physical.shape[1]
+        or num_rows <= 0
+    ):
+        return None
+
+    num_queries, width = physical.shape
+    block_w = 128
+    num_blocks = triton.cdiv(width, block_w)
+    keys = packed.new_empty((num_queries, 1, width, head_dim), dtype=torch.bfloat16)
+    values = packed.new_empty((num_queries, 1, width, head_dim), dtype=torch.bfloat16)
+    invalid_u8 = physical.new_empty((num_queries, 1, 1, width), dtype=torch.uint8)
+    _gather_bf16_qsa_hisparse_rows_kernel[(num_queries * num_blocks,)](
+        packed.view(torch.int32),
+        physical,
+        keys.view(torch.int32),
+        values.view(torch.int32),
+        invalid_u8,
+        num_rows,
+        physical.stride(0),
+        WIDTH=width,
+        BLOCK_W=block_w,
+        NUM_BLOCKS=num_blocks,
+        DIM_I32=head_dim // 2,
+        ROW_I32=head_dim,
+    )
+    return keys, values, invalid_u8.view(torch.bool)
+
+
 __all__ = [
     "supports_qsa_int8_c8_decode_layout",
     "supports_qsa_int8_c8_packed_pages",
     "try_fused_qsa_int8_c8_decode_gather",
+    "try_gather_bf16_qsa_hisparse_rows",
     "try_gather_qsa_int8_c8_pages",
     "try_prepare_qsa_int8_c8_decode_layout",
     "try_store_qsa_int8_c8_hisparse_rows",
