@@ -188,7 +188,7 @@ def build_qsa_metadata_ascend(
     return token_to_req, logical_positions, visible_blocks, slot_mapping
 
 
-@triton.jit(do_not_specialize=["num_reqs"])
+@triton.jit(do_not_specialize=["num_reqs", "idx_mapping_stride"])
 def _prepare_ple_ngram_context_kernel(
     idx_mapping_ptr,
     num_computed_ptr,
@@ -197,6 +197,7 @@ def _prepare_ple_ngram_context_kernel(
     all_token_ids_ptr,
     context_ptr,
     all_tokens_stride_0,
+    idx_mapping_stride,
     num_reqs,
     eos_token_id,
     USE_SEGMENT_STARTS: tl.constexpr,
@@ -210,7 +211,7 @@ def _prepare_ple_ngram_context_kernel(
     if row >= num_reqs:
         tl.store(out_ptr, eos_token_id, mask=col_mask)
         return
-    req = tl.load(idx_mapping_ptr + row).to(tl.int64)
+    req = tl.load(idx_mapping_ptr + row * idx_mapping_stride).to(tl.int64)
     if USE_SEGMENT_STARTS:
         seq_len = tl.load(seq_lens_ptr + row).to(tl.int64)
         q_start = tl.load(query_start_loc_ptr + row).to(tl.int64)
@@ -255,6 +256,7 @@ def prepare_ple_ngram_context_ascend(
         all_token_ids,
         context,
         all_token_ids.stride(0),
+        idx_mapping.stride(0),
         num_reqs,
         eos_token_id,
         USE_SEGMENT_STARTS=use_segment_starts,
