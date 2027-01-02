@@ -644,8 +644,6 @@ def qsa_select_paged_tokens_lightning_v2(
     ):
         k_in, block_table = _remap_bf16_indexer_pages(k_in, block_table[:requests], hisparse_page_tables)
     groups = None
-    if metadata is None or rows != prepared_rows:
-        metadata = metadata_op(q_in.shape[1], 1, _HEAD_DIM, block_topk, batch_size=requests, **meta_kwargs, **common)
     # #28830 dynamic all-gather shard for bf16 prefill scoring.
     if quant_mode == 0 and rows >= _TP_SHARD_MIN_ROWS:
         groups = _tp_shard_lightning(
