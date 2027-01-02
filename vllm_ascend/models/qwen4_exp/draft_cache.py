@@ -17,6 +17,14 @@ def get_qwen4_target_and_draft_groups(vllm_config, layer_configs, group_layers, 
     groups retain their policy and order, followed by independently grouped
     draft layers.
     """
+
+    from vllm_ascend.hisparse.utils import is_hisparse_enabled
+    if is_hisparse_enabled(vllm_config):
+        # Qwen4 C8 HiSparse + MTP heterogeneous target/draft grouping is owned
+        # by get_qsa_hisparse_kv_cache_groups(); splitting target/draft here
+        # loses derived draft page layers (hisparse_device/hot) and raises
+        # "foreign target layers".
+        return None
     model = getattr(vllm_config, "model_config", None)
     hf = getattr(model, "hf_config", None)
     spec = getattr(vllm_config, "speculative_config", None)
