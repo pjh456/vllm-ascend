@@ -10,7 +10,5 @@ entries:
       blocks are protected from eviction ordering.
   - category: config
     text: >-
-      VLLM_ASCEND_QSA_C8_HISPARSE_FUSED_A2 now defaults to 1 on Atlas A2
-      (fused INT8 C8 decode); set it to 0 to restore the Torch staging path.
       Added VLLM_ASCEND_HISPARSE_DEDUP_KV_HEAD_HOST (default 1; set 0 to
       disable per-KV-head Host DRAM dedup across TP ranks).

@@ -9,7 +9,6 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from vllm_ascend import envs
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -168,13 +167,13 @@ def test_qsa_int8_c8_fused_attention_matches_fallback(monkeypatch: pytest.Monkey
     torch.manual_seed(7)
     query = (torch.randn((queries, 16, DIM), dtype=torch.float32) * 0.25).to(torch.bfloat16).npu()
 
-    monkeypatch.setattr(envs, "VLLM_ASCEND_QSA_C8_HISPARSE_FUSED_A2", "0")
+    monkeypatch.setattr(hisparse_c8, "_fused_c8_decode_enabled", lambda: False)
     output_ref = torch.empty_like(query)
     lengths_ref = hisparse_c8.attend_resolved_qsa_c8(
         layer, query, packed, physical, output_ref, allow_fused_gather=True
     )
 
-    monkeypatch.setattr(envs, "VLLM_ASCEND_QSA_C8_HISPARSE_FUSED_A2", "1")
+    monkeypatch.setattr(hisparse_c8, "_fused_c8_decode_enabled", lambda: True)
     output_fused = torch.empty_like(query)
     lengths_fused = hisparse_c8.attend_resolved_qsa_c8(
         layer, query, packed, physical, output_fused, allow_fused_gather=True
@@ -206,7 +205,7 @@ def test_qsa_int8_c8_a2_uses_chunk64(monkeypatch: pytest.MonkeyPatch) -> None:
     packed = _make_packed(pages, page_stride, 24680)
     layer = _make_layer()
     query = torch.zeros((queries, 16, DIM), dtype=torch.bfloat16, device="npu")
-    monkeypatch.setattr(envs, "VLLM_ASCEND_QSA_C8_HISPARSE_FUSED_A2", "1")
+    monkeypatch.setattr(hisparse_c8, "_fused_c8_decode_enabled", lambda: True)
     assert hisparse_c8._fused_c8_decode_enabled()
     assert get_current_hardware_profile().supports(HardwareCapability.QSA_INT8_C8_DECODE_CHUNK64)
     assert hisparse_c8._resolved_qsa_c8_chunk_size(layer, packed, physical, page_stride, True) == 64
@@ -262,11 +261,11 @@ def test_qsa_int8_c8_fused_strided_all_valid_and_expand_tiled(monkeypatch: pytes
     physical = padded.npu()[:, :WIDTH]
     query = (torch.randn((queries, 16, DIM), generator=gen, dtype=torch.float32) * 0.25).to(torch.bfloat16).npu()
 
-    monkeypatch.setattr(envs, "VLLM_ASCEND_QSA_C8_HISPARSE_FUSED_A2", "0")
+    monkeypatch.setattr(hisparse_c8, "_fused_c8_decode_enabled", lambda: False)
     out_ref = torch.empty_like(query)
     len_ref = hisparse_c8.attend_resolved_qsa_c8(layer, query, packed, physical, out_ref, allow_fused_gather=True)
 
-    monkeypatch.setattr(envs, "VLLM_ASCEND_QSA_C8_HISPARSE_FUSED_A2", "1")
+    monkeypatch.setattr(hisparse_c8, "_fused_c8_decode_enabled", lambda: True)
     out_fused = torch.empty_like(query)
     len_fused = hisparse_c8.attend_resolved_qsa_c8(layer, query, packed, physical, out_fused, allow_fused_gather=True)
     torch.npu.synchronize()

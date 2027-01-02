@@ -115,19 +115,7 @@ def test_resolved_c8_layout_keeps_groups_tail_and_empty_queries():
     assert page_stride > page_size
 
 
-def test_fused_c8_decode_fallback_on_a2(monkeypatch):
-    from vllm_ascend import envs
-    from vllm_ascend.device import device_config
-    from vllm_ascend.device.hardware import AscendDeviceType
-
-    monkeypatch.setattr(envs, "VLLM_ASCEND_QSA_C8_HISPARSE_FUSED_A2", "1")
-    monkeypatch.setattr(device_config, "get_ascend_device_type", lambda: AscendDeviceType.A2)
-    assert hisparse_c8._fused_c8_decode_enabled()
-    monkeypatch.setattr(envs, "VLLM_ASCEND_QSA_C8_HISPARSE_FUSED_A2", "0")
-    assert not hisparse_c8._fused_c8_decode_enabled()
-    monkeypatch.setattr(envs, "VLLM_ASCEND_QSA_C8_HISPARSE_FUSED_A2", "1")
-    monkeypatch.setattr(device_config, "get_ascend_device_type", lambda: AscendDeviceType.A3)
-    monkeypatch.setattr(envs, "VLLM_ASCEND_QSA_C8_HISPARSE_FUSED_A2", "0")
+def test_fused_c8_decode_enabled():
     assert hisparse_c8._fused_c8_decode_enabled()
 
 
