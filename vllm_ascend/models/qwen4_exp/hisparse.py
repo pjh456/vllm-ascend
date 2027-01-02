@@ -34,7 +34,12 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_hisparse import expand_qsa_decode_indi
 
 from .c8_formats import QSAKVCacheFormat, qsa_c8_row_width
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS, qsa_gbsa_attention
-from .hisparse_c8 import attend_resolved_qsa_c8, attend_staged_qsa_c8, pack_qsa_c8_rows
+from .hisparse_c8 import (
+    attend_resolved_qsa_c8,
+    attend_staged_qsa_c8,
+    pack_qsa_c8_rows,
+    try_store_qsa_c8_hisparse_rows,
+)
 from .lightning_indexer import QSAIndexerMetadataProtocol
 from .qsa import AscendQSABackend, AscendQSAMetadataBuilder, AscendQwen4ExpQSAAttention, _store_qsa_cache_rows
 
@@ -465,12 +470,12 @@ def run_qsa_hisparse(
     if num_written > 0:
         key_rows, value_rows = key[:num_written], value[:num_written]
         if c8:
-            packed = pack_qsa_c8_rows(layer, key_rows, value_rows)
-            store_view = resident.view(torch.uint8)
+            if not try_store_qsa_c8_hisparse_rows(layer, resident, slots, key_rows, value_rows):
+                packed = pack_qsa_c8_rows(layer, key_rows, value_rows)
+                _store_qsa_cache_rows(resident.view(torch.uint8).unsqueeze(2), slots, packed)
         else:
             packed = torch.cat((key_rows, value_rows), dim=-1).flatten(1)
-            store_view = resident
-        _store_qsa_cache_rows(store_view.unsqueeze(2), slots, packed)
+            _store_qsa_cache_rows(resident.unsqueeze(2), slots, packed)
     finish_hisparse_kv_update(cache, metadata)
 
     group_topk = layer.indexer.token_topk // GBSA_COMPRESS_RATIO

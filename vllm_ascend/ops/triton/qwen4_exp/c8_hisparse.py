@@ -7,15 +7,19 @@ import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_ascend.models.qwen4_exp.c8_formats import (
+    INT8_C8_QUANT_MAX,
     INT8_C8_SCALE_BYTES,
+    INT8_C8_SCALE_MIN,
     QSAKVCacheFormat,
     qsa_c8_row_width,
 )
+from vllm_ascend.ops.triton.qwen4_exp.c8_utils import round_c8_symmetric
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     GBSA_COMPRESS_RATIO,
     GBSA_PAGE_SIZE,
     GBSA_RESIDUAL_TOKENS,
 )
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
 _INT8_C8_DECODE_GROUPS = 512
 _INT8_C8_LAYOUT_TILE_GROUPS = 128
@@ -622,10 +626,163 @@ def try_fused_qsa_int8_c8_decode_gather(
     return keys, values, scales, sparse_idx, sparse_count, used_q, table, cu_q
 
 
+_INT8_VALUE_MIN = -128.0
+
+
+@triton.jit(
+    do_not_specialize=(
+        "slot_stride",
+        "k_row_stride",
+        "k_head_stride",
+        "v_row_stride",
+        "v_head_stride",
+        "res_page_stride_u8",
+        "res_tok_stride_u8",
+        "num_rows",
+        "capacity",
+    )
+)
+def _store_qsa_int8_c8_hisparse_rows_kernel(
+    keys_ptr,
+    values_ptr,
+    slots_ptr,
+    resident_u8_ptr,
+    resident_f32_ptr,
+    v_scale_ptr,
+    slot_stride,
+    k_row_stride,
+    k_head_stride,
+    k_dim_stride,
+    v_row_stride,
+    v_head_stride,
+    v_dim_stride,
+    res_page_stride_u8,
+    res_tok_stride_u8,
+    num_rows,
+    capacity,
+    PAGE_SIZE: tl.constexpr,
+    DIM: tl.constexpr,
+    ROW_BYTES: tl.constexpr,
+    QUANT_MAX: tl.constexpr,
+    VALUE_MIN: tl.constexpr,
+    SCALE_MIN: tl.constexpr,
+):
+    """Single-kernel quantize + pack + scatter for single-head INT8_C8 HiSparse rows."""
+    dim = tl.arange(0, DIM)
+    vs_cached = tl.load(v_scale_ptr + dim)
+    res_page_stride_f32 = res_page_stride_u8 // 4
+    res_tok_stride_f32 = res_tok_stride_u8 // 4
+    pad_idx = tl.arange(0, 8)
+    pad_n: tl.constexpr = (ROW_BYTES - 2 * DIM - 4) // 4
+
+    for row in range(tl.program_id(0), num_rows, tl.num_programs(0)):
+        slot = tl.load(slots_ptr + row.to(tl.int64) * slot_stride).to(tl.int64)
+        if (slot >= 0) & (slot < capacity):
+            page = slot // PAGE_SIZE
+            tok = slot % PAGE_SIZE
+            k_src = row.to(tl.int64) * k_row_stride
+            v_src = row.to(tl.int64) * v_row_stride
+            k_val = tl.load(keys_ptr + k_src + dim * k_dim_stride).to(tl.float32)
+            k_sc = tl.maximum(tl.div_rn(tl.max(tl.abs(k_val), 0), QUANT_MAX), SCALE_MIN)
+            k_q = round_c8_symmetric(k_val, k_sc)
+            k_q = tl.minimum(tl.maximum(k_q, -QUANT_MAX), QUANT_MAX).to(tl.int8)
+
+            v_val = tl.load(values_ptr + v_src + dim * v_dim_stride).to(tl.float32)
+            v_q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(v_val, vs_cached))
+            v_q = tl.minimum(tl.maximum(v_q, VALUE_MIN), QUANT_MAX).to(tl.int8)
+
+            dst_u8 = page * res_page_stride_u8 + tok * res_tok_stride_u8
+            tl.store(resident_u8_ptr + dst_u8 + dim, k_q.to(tl.uint8, bitcast=True))
+            tl.store(resident_u8_ptr + dst_u8 + DIM + dim, v_q.to(tl.uint8, bitcast=True))
+
+            dst_f32 = page * res_page_stride_f32 + tok * res_tok_stride_f32
+            tl.store(resident_f32_ptr + dst_f32 + (2 * DIM) // 4, k_sc)
+            if pad_n > 0:
+                tl.store(
+                    resident_f32_ptr + dst_f32 + (2 * DIM) // 4 + 1 + pad_idx,
+                    tl.zeros((8,), dtype=tl.float32),
+                    mask=pad_idx < pad_n,
+                )
+
+
+def try_store_qsa_int8_c8_hisparse_rows(
+    resident: torch.Tensor,
+    slots: torch.Tensor,
+    keys: torch.Tensor,
+    values: torch.Tensor,
+    v_scale: torch.Tensor,
+) -> bool:
+    """Fuse INT8_C8 quantization, row packing, and scatter directly into HiSparse resident storage."""
+    if (
+        not HAS_TRITON
+        or resident.device.type != "npu"
+        or keys.ndim != 3
+        or values.ndim != 3
+        or keys.shape != values.shape
+        or keys.shape[1] != 1
+        or keys.shape[2] != 256
+        or keys.device != resident.device
+        or values.device != resident.device
+        or slots.device != resident.device
+        or slots.dtype not in (torch.int32, torch.int64)
+        or v_scale.device != resident.device
+        or v_scale.dtype != torch.float32
+        or v_scale.numel() != 256
+        or not v_scale.is_contiguous()
+        or resident.ndim != 3
+        or resident.dtype not in (torch.bfloat16, torch.uint8)
+        or resident.stride(-1) != 1
+        or not resident.shape[0]
+        or not resident.shape[1]
+    ):
+        return False
+
+    head_dim = keys.shape[2]
+    row_bytes = qsa_c8_row_width(QSAKVCacheFormat.INT8_C8, 1, head_dim)
+    elem_size = resident.element_size()
+    if (
+        resident.shape[-1] * elem_size != row_bytes
+        or resident.stride(1) * elem_size != row_bytes
+        or resident.stride(0) * elem_size % INT8_C8_SCALE_BYTES != 0
+        or resident.storage_offset() * elem_size % INT8_C8_SCALE_BYTES != 0
+    ):
+        return False
+
+    flat_slots = slots.reshape(-1)
+    updates = min(flat_slots.shape[0], keys.shape[0])
+    if updates <= 0:
+        return True
+    res_u8 = resident.view(torch.uint8)
+    cores = min(updates, get_vectorcore_num())
+    _store_qsa_int8_c8_hisparse_rows_kernel[(cores,)](
+        keys,
+        values,
+        flat_slots,
+        res_u8,
+        resident.view(torch.float32),
+        v_scale,
+        flat_slots.stride(0),
+        *keys.stride(),
+        *values.stride(),
+        res_u8.stride(0),
+        res_u8.stride(1),
+        updates,
+        resident.shape[0] * resident.shape[1],
+        PAGE_SIZE=resident.shape[1],
+        DIM=head_dim,
+        ROW_BYTES=row_bytes,
+        QUANT_MAX=float(INT8_C8_QUANT_MAX),
+        VALUE_MIN=_INT8_VALUE_MIN,
+        SCALE_MIN=INT8_C8_SCALE_MIN,
+    )
+    return True
+
+
 __all__ = [
     "supports_qsa_int8_c8_decode_layout",
     "supports_qsa_int8_c8_packed_pages",
     "try_fused_qsa_int8_c8_decode_gather",
     "try_gather_qsa_int8_c8_pages",
     "try_prepare_qsa_int8_c8_decode_layout",
+    "try_store_qsa_int8_c8_hisparse_rows",
 ]

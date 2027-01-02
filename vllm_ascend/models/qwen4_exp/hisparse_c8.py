@@ -81,6 +81,27 @@ def pack_qsa_c8_rows(layer: AscendQwen4ExpQSAAttention, key: torch.Tensor, value
     return _pack_c8_components(kv_format, key_codes, value_codes, key_scale.view(torch.uint8).flatten(-2))
 
 
+def try_store_qsa_c8_hisparse_rows(
+    layer: AscendQwen4ExpQSAAttention,
+    resident: torch.Tensor,
+    slots: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+) -> bool:
+    """Quantize, pack, and scatter INT8_C8 rows directly into HiSparse resident storage when supported."""
+    if (
+        resident.device.type != "npu"
+        or getattr(layer, "qsa_kv_format", None) is not QSAKVCacheFormat.INT8_C8
+        or getattr(layer, "num_kv_heads", None) != 1
+        or getattr(layer, "head_dim", None) != 256
+        or not _fused_c8_decode_enabled()
+    ):
+        return False
+    from vllm_ascend.ops.triton.qwen4_exp.c8_hisparse import try_store_qsa_int8_c8_hisparse_rows
+
+    return try_store_qsa_int8_c8_hisparse_rows(resident, slots, key, value, layer.fa_v.scale)
+
+
 def _unpack_c8_pages(
     kv_format: QSAKVCacheFormat,
     packed: torch.Tensor,
@@ -445,4 +466,5 @@ __all__ = [
     "attend_resolved_qsa_c8",
     "attend_staged_qsa_c8",
     "pack_qsa_c8_rows",
+    "try_store_qsa_c8_hisparse_rows",
 ]

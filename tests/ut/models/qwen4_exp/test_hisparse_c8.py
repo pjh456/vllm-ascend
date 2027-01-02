@@ -521,6 +521,58 @@ def test_hisparse_metadata_builder_exposes_prepare_step_metadata():
     )
 
 
+def test_fused_pack_store_short_circuits_pack_and_store_rows(monkeypatch):
+    fmt = QSAKVCacheFormat.INT8_C8
+    width = qsa_c8_row_width(fmt, 1, 256)
+    resident = torch.empty((2, 128, width // 2), dtype=torch.bfloat16)
+    cache = Mock(all_context_pages_resident=True)
+    cache.write_target.return_value = resident, torch.arange(4), 4
+    cache.runtime = SimpleNamespace(host_cache=torch.empty((256, width // 2), dtype=torch.bfloat16))
+    resolve_name = "swap_in" if vllm_version_is("0.35.0") else "resolve_residency"
+    getattr(cache, resolve_name).return_value = torch.zeros((4, 7), dtype=torch.int32)
+    group = Mock(logical_topk_indices=torch.full((4, 7), -1, dtype=torch.int32))
+    group.physical_kv_cache.return_value = resident
+    layer = SimpleNamespace(
+        qsa_kv_format=fmt,
+        _hisparse_triton_decode_indices=False,
+        _hisparse_selection_width=7,
+        index_group=group,
+        hisparse_cache=cache,
+        num_kv_heads=1,
+        head_dim=256,
+        indexer=SimpleNamespace(token_topk=4, skip_topk=False),
+        fa_v=SimpleNamespace(scale=torch.ones((1, 256))),
+        c8_p_scale=torch.ones((1,)),
+    )
+    metadata = SimpleNamespace(
+        num_actual_tokens=4,
+        num_input_tokens=4,
+        num_decode_tokens=4,
+        num_decodes=1,
+        num_reqs=1,
+        uniform_decode_q_len=1,
+        hisparse_for_capture=False,
+        slot_mapping=torch.arange(4),
+        block_size=128,
+        req_id_per_token=torch.zeros((4,), dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
+    )
+    selected = torch.zeros((4, 4), dtype=torch.int32)
+    pack_mock = Mock()
+    store_mock = Mock()
+    fused_store_mock = Mock(return_value=True)
+    monkeypatch.setattr(hisparse, "try_store_qsa_c8_hisparse_rows", fused_store_mock)
+    monkeypatch.setattr(hisparse, "pack_qsa_c8_rows", pack_mock)
+    monkeypatch.setattr(hisparse, "_store_qsa_cache_rows", store_mock)
+    monkeypatch.setattr(hisparse, "attend_resolved_qsa_c8", Mock(return_value=torch.ones((4,), dtype=torch.int32)))
+    query = torch.zeros((4, 1, 256), dtype=torch.bfloat16)
+    output = torch.zeros_like(query)
+    hisparse.run_qsa_hisparse(layer, metadata, None, selected, query, query, query, output)
+    fused_store_mock.assert_called_once()
+    pack_mock.assert_not_called()
+    store_mock.assert_not_called()
+
+
 def test_gather_prefill_cache_uses_device_cache_keyword():
     import inspect
 
